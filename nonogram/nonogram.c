@@ -7,8 +7,11 @@
 #include <time.h>
 
 #define BOARD_SIZE 25
-#define MAX_CLUES (BOARD_SIZE + 1) / 2 // 1 1 1 1 ... 1
+#define MAX_CLUES (BOARD_SIZE + 1) / 2 // 1 1 1 1 ... 1 = 13 * 1s
 #define PUZZLE_COUNT 1000
+#define MEMO_UNVISITED -1
+#define MEMO_FALSE 0
+#define MEMO_TRUE 1
 
 typedef enum {
     EMPTY = 0,
@@ -22,6 +25,11 @@ typedef struct {
 } Clue; // description
 
 typedef struct {
+    bool feasible; // has answer or not
+    CellState cells[BOARD_SIZE]; // what it looks
+} LineResult;
+
+typedef struct {
     CellState board[BOARD_SIZE][BOARD_SIZE]; // i = row, j = col
 
     Clue rowClues[BOARD_SIZE];
@@ -29,6 +37,179 @@ typedef struct {
 } Puzzle;
 
 FILE *input;
+
+// u or 0 >> 0
+static bool CanBeEmpty(
+    const CellState line[BOARD_SIZE],
+    int begin,
+    int end)
+{
+    
+    for (int i = begin; i < end; i++) {
+        if (line[i] == BLACK) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// u or 1 >> 1
+static bool CanBeBlack(
+    const CellState line[BOARD_SIZE],
+    int begin,
+    int end)
+{
+    
+    for (int i = begin; i < end; i++) {
+        if (line[i] == EMPTY) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/*
+ * FixDP(i, j)：
+ * line 的前 i 格，是否能符合 clue 的前 j 個提示。
+ */
+static bool FixDP(
+    const CellState line[BOARD_SIZE],
+    const Clue *clue,
+    int i,
+    int j,
+    int memo[BOARD_SIZE + 1][MAX_CLUES + 1])
+{
+    if (memo[i][j] != MEMO_UNVISITED) {
+        return memo[i][j] == MEMO_TRUE;
+    }
+
+    bool result = false;
+
+    /*
+     * 沒有任何提示時，前 i 格必須全部能設為 EMPTY。
+     */
+    if (j == 0) {
+        result = CanBeEmpty(line, 0, i);
+    }
+    /*
+     * 已經沒有格子，但仍然有提示，必定不可行。
+     */
+    else if (i == 0) {
+        result = false;
+    }
+    else {
+        /*
+         * 情況一：
+         * 第 i-1 格為 EMPTY。
+         *
+         * 若它目前不是已知 BLACK，就可以嘗試忽略這一格，
+         * 再判斷前 i-1 格是否能符合前 j 個提示。
+         */
+        if (line[i - 1] != BLACK &&
+            FixDP(line, clue, i - 1, j, memo)) {
+            result = true;
+        }
+
+        /*
+         * 情況二：
+         * 第 j-1 個黑塊結束於第 i-1 格。
+         */
+        if (!result) {
+            int blockLength = clue->clue[j - 1];
+            int blockStart = i - blockLength;
+
+            /*
+             * 黑塊不能超出 line 左邊界，而且區間內不能有 EMPTY。
+             */
+            if (blockStart >= 0 &&
+                CanBeBlack(line, blockStart, i)) {
+
+                if (blockStart == 0) {
+                    /*
+                     * 黑塊剛好從 line[0] 開始。
+                     * 此時前面不能還有其他提示。
+                     */
+                    result = (j == 1);
+                }
+                else {
+                    /*
+                     * 黑塊前一格 blockStart-1 是分隔格，
+                     * 因此不能是已知 BLACK。
+                     *
+                     * 剩餘提示必須能放入：
+                     * line[0 ... blockStart-2]
+                     *
+                     * 該區間長度為 blockStart-1。
+                     */
+                    if (line[blockStart - 1] != BLACK) {
+                        result = FixDP(
+                            line,
+                            clue,
+                            blockStart - 1,
+                            j - 1,
+                            memo);
+                    }
+                }
+            }
+        }
+    }
+
+    memo[i][j] = result ? MEMO_TRUE : MEMO_FALSE;
+    return result;
+}
+
+bool IsLineFixable(
+    const CellState line[BOARD_SIZE],
+    const Clue *clue)
+{
+    if (line == NULL || clue == NULL) {
+        return false;
+    }
+
+    if (clue->count < 0 || clue->count > MAX_CLUES) {
+        return false;
+    }
+
+    /*
+     * 先驗證提示本身是否合法，並計算最少需要的格數。
+     */
+    int minimumLength = 0;
+
+    for (int i = 0; i < clue->count; i++) {
+        if (clue->clue[i] <= 0 ||
+            clue->clue[i] > BOARD_SIZE) {
+            return false;
+        }
+
+        minimumLength += clue->clue[i];
+    }
+
+    if (clue->count > 0) {
+        minimumLength += clue->count - 1;
+    }
+
+    if (minimumLength > BOARD_SIZE) {
+        return false;
+    }
+
+    int memo[BOARD_SIZE + 1][MAX_CLUES + 1];
+
+    for (int i = 0; i <= BOARD_SIZE; i++) {
+        for (int j = 0; j <= MAX_CLUES; j++) {
+            memo[i][j] = MEMO_UNVISITED;
+        }
+    }
+
+    return FixDP(
+        line,
+        clue,
+        BOARD_SIZE,
+        clue->count,
+        memo);
+}
+LineResult SolveLine(const CellState line[BOARD_SIZE], const Clue *clue);
 
 Puzzle *CreatePuzzle() {
 
@@ -53,7 +234,12 @@ CellState GetCell(Puzzle *puzzle, int row, int col) {
     return puzzle->board[row][col];
 }
 
-void SetBoard(Puzzle *puzzle, int row, int col, int state) {
+void SetBoard(
+    Puzzle *puzzle,
+    int row,
+    int col,
+    CellState state)
+{
     puzzle->board[row][col] = state;
 }
 
@@ -73,7 +259,7 @@ void CopyColToLine(Puzzle *puzzle, int col, CellState line[BOARD_SIZE]) {
     
 }
 
-// read clues for current puzzle, former 25 = up to down, later 25 = left to right
+// read clues for current puzzle, former 25 = row clues, later 25 = col clues
 void ReadClues(int puzzleNum, Puzzle *puzzle) {
 
     printf("reading clues for puzzle number: %d\n", puzzleNum);
@@ -104,7 +290,7 @@ void ReadClues(int puzzleNum, Puzzle *puzzle) {
 
                         char *token = strtok(line, "\t\n"); // split line into tokens
 
-                        while (token != NULL && clueCount < 25) {
+                        while (token != NULL && clueCount < MAX_CLUES) {
 
                             puzzle->rowClues[i].clue[clueCount] = atoi(token);
                             clueCount++;
@@ -126,7 +312,7 @@ void ReadClues(int puzzleNum, Puzzle *puzzle) {
                         int clueCount = 0;
                         char *token = strtok(line, "\t\n"); // split line into tokens
 
-                        while (token != NULL && clueCount < BOARD_SIZE) {
+                        while (token != NULL && clueCount < MAX_CLUES) {
 
                             puzzle->colClues[j].clue[clueCount] = atoi(token);
                             clueCount++;
@@ -198,174 +384,145 @@ void PrintLine(CellState line[BOARD_SIZE]) {
 
 }
 
-void ShowExeTime(time_t start, time_t end) {
+void ShowExeTime(clock_t start, clock_t end) {
     double exeTime = (double)(end - start) / CLOCKS_PER_SEC;
     printf("%6.3f s\n", exeTime);
-}
-
-int GetLen(int *s) {
-    return sizeof(s) / sizeof(s[0]);
-}
-
-char* Status(int *G) {
-
-}
-
-int *Concat(int *s, int *t) { // concat 2 arrays
-
-    int *result = malloc(GetLen(s) + GetLen(t));
-
-    for (int i = 0; i < GetLen(s); i++) {
-        result[i] = s[i];
-    }
-
-    for (int i = 0; i < GetLen(t); i++) {
-        result[GetLen(s) + i] = t[i];
-    }
-
-    return result;
-}
-
-bool Fixable(int *s, int *d) { // u1u0 is fixable when d = [3] (1110)
-
-}
-
-int Fix(int *s, int *d, int i, int j) { // Si denote string s1s2...si; Dj denote desc <d1, d2, ..., dj>
-
-    if (i == 0 && j == 0) {
-        return true;
-    }
-    else if (i == 0 && j >= 1) {
-        return false;
-    }
-    else {
-        return Fix0(s, d, i, j) || Fix1(s, d, i, j);
-    }
-
-}
-
-int Fix0(int *s, int *d, int i, int j) { // guess 0
-    
-    if (s[i] == 0 || s[i] == 2) {
-        return Fix(s, d, i - 1, j);
-    }
-    else {
-        return false;
-    }
-
-}
-
-int Fix1(int *s, int *d, int i, int j) { // guess 1
-
-    if (j >= 1 && i >= d[j] + 1 && s[i - d[j]]) { // matches that pack of things (?)
-        return Fix(s, d, i - d[j] - 1, j - 1);
-    }
-    else {
-        return false;
-    }
-}
-
-int *Paint(int *s, int *d, int i, int j) {
-
-    if (i == 0) {
-        // no intersection
-        return;
-    }
-    else {
-        return PaintP(s, d, i, j);
-    }
-
-}
-
-int *PaintP(int *s, int *d, int i, int j) {
-
-    if (Fix0(s, d, i, j) && !Fix1(s, d, i, j)) {
-        return Paint0(s, d, i, j);
-    }
-    else if (!Fix0(s, d, i, j) && Fix1(s, d, i, j)) {
-        return Paint1(s, d, i, j);
-    }
-    else {
-        return Merge(Paint0(s, d, i, j), Paint1(s, d, i, j));
-    }
-
-}
-
-int *Paint0(int *s, int *d, int i, int j) {
-
-    int empty[] = {EMPTY};
-
-    return Concat(Paint(s, d, i - 1, j), empty);
-}
-
-int *Paint1(int *s, int *d, int i, int j) {
-
-    int pack[] = Pack(d[j]);
-
-    return Concat(Paint(s, d, i - d[j] - 1, j - 1), pack); // + pack(d[j])
-}
-
-int *Merge(int *s, int *t) {
-
-    int m[BOARD_SIZE];
-
-    for (int k = 0; k < GetLen(s); k++) {
-        m[k] = MergeC(s[k], t[k]);
-    }
-
-    free(s);
-    free(t);
-
-    return m;
-
-}
-
-int MergeC(int s, int t) { // get intersection from 2 strings
-
-    if (s == t) {
-
-        if (t == EMPTY) {
-            return EMPTY;
-        }
-        else if (t == BLACK) {
-            return BLACK;
-        }
-
-    }
-    else {
-        return UNKNOWN;
-    }
-
 }
 
 void Propagate(int *G) {
 
 }
 
-void main() {
+static void FillLine(
+    CellState line[BOARD_SIZE],
+    CellState state)
+{
+    for (int i = 0; i < BOARD_SIZE; i++) {
+        line[i] = state;
+    }
+}
+
+static void TestIsLineFixable(void)
+{
+    CellState line[BOARD_SIZE];
+    Clue clue;
+
+    /*
+     * 測試一：
+     * uuu + 後面全空，提示 [3]
+     * 可以是 111000...
+     */
+    FillLine(line, EMPTY);
+    line[0] = UNKNOWN;
+    line[1] = UNKNOWN;
+    line[2] = UNKNOWN;
+
+    clue.count = 1;
+    clue.clue[0] = 3;
+
+    printf("Test 1: %s\n",
+           IsLineFixable(line, &clue) ? "PASS" : "FAIL");
+
+    /*
+     * 測試二：
+     * 101 + 後面全空，提示 [3]
+     * 中間已知是 EMPTY，不可能形成連續三格。
+     */
+    FillLine(line, EMPTY);
+    line[0] = BLACK;
+    line[1] = EMPTY;
+    line[2] = BLACK;
+
+    printf("Test 2: %s\n",
+           !IsLineFixable(line, &clue) ? "PASS" : "FAIL");
+
+    /*
+     * 測試三：
+     * 111 + 後面全空，提示 [3]
+     */
+    FillLine(line, EMPTY);
+    line[0] = BLACK;
+    line[1] = BLACK;
+    line[2] = BLACK;
+
+    printf("Test 3: %s\n",
+           IsLineFixable(line, &clue) ? "PASS" : "FAIL");
+
+    /*
+     * 測試四：
+     * 1111 + 後面全空，提示 [3]
+     * 多出一個 BLACK，因此不可行。
+     */
+    FillLine(line, EMPTY);
+    line[0] = BLACK;
+    line[1] = BLACK;
+    line[2] = BLACK;
+    line[3] = BLACK;
+
+    printf("Test 4: %s\n",
+           !IsLineFixable(line, &clue) ? "PASS" : "FAIL");
+
+    /*
+     * 測試五：
+     * 沒有提示，整條線沒有 BLACK，應可行。
+     */
+    FillLine(line, UNKNOWN);
+    clue.count = 0;
+
+    printf("Test 5: %s\n",
+           IsLineFixable(line, &clue) ? "PASS" : "FAIL");
+
+    /*
+     * 測試六：
+     * 沒有提示，但存在 BLACK，應不可行。
+     */
+    FillLine(line, UNKNOWN);
+    line[10] = BLACK;
+    clue.count = 0;
+
+    printf("Test 6: %s\n",
+           !IsLineFixable(line, &clue) ? "PASS" : "FAIL");
+}
+
+int main(void) {
 
     input = fopen("nonogram_input.txt", "r");
     
     if (input == NULL) {
         printf("error opening file\n");
-        return;
+        return EXIT_FAILURE;
     }
 
-    time_t start = clock();
+    clock_t start = clock();
 
     Puzzle *puzzle = CreatePuzzle();
+
+    if (puzzle == NULL) {
+        fprintf(stderr, "failed to allocate puzzle\n");
+        fclose(input);
+        return EXIT_FAILURE;
+    }
     CellState line[BOARD_SIZE];
 
-    ReadClues(1, puzzle);
-    PrintBoard(puzzle);
-    CopyRowToLine(puzzle, 0, line);
-    PrintLine(line);
+    TestIsLineFixable();
 
-    time_t end = clock();
+    ReadClues(1, puzzle);
+    // PrintBoard(puzzle);
+    CopyRowToLine(puzzle, 0, line);
+
+    bool fixable = IsLineFixable(
+        line,
+        &puzzle->rowClues[0]);
+
+    printf("row 0 is %s\n",
+        fixable ? "fixable" : "not fixable");
+
+    clock_t end = clock();
 
     ShowExeTime(start, end);
 
     
     fclose(input);
+    return EXIT_SUCCESS;
 
 }

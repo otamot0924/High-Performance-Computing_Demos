@@ -20,9 +20,11 @@ int main(int argc, char *argv[]) { // the params that execution command passes i
 	time = -MPI_Wtime(); // start the timer
 
 	// 0000 0000 0000 0000 ~ 1111 1111 1111 1111 (2^16 combinations)
-	for (i = id; i <= 65535; i+=p) { // cyclic distribution: id = 0 >> 0, 4, 8, 12 ...; id = 1 >> 1, 5, 9, 13 ...; ...
-		solutions += check_circuit(id, i);
-	}
+	// for (int j = 0; j < 1000; j++) {
+		for (i = id; i <= 65535; i+=p) { // cyclic distribution: id = 0 >> 0, 4, 8, 12 ...; id = 1 >> 1, 5, 9, 13 ...; ...
+			solutions += check_circuit(id, i);
+		}
+	// }
 
 	MPI_Reduce(&solutions, &global_solutions, 1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
 
@@ -57,10 +59,10 @@ int check_circuit(int id, int z)
 	(v[14] || v[15])
 	)
 	{
-		printf("%d) %d%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d\n", id,
-		v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8],
-		v[9], v[10], v[11], v[12], v[13], v[14], v[15]
-		);
+		// printf("%d) %d%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d\n", id,
+		// v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8],
+		// v[9], v[10], v[11], v[12], v[13], v[14], v[15]
+		// );
 		fflush(stdout);
 		return 1;
 	}

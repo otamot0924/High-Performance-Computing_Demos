@@ -1,7 +1,7 @@
 #include <stdio.h>
 #include <time.h>
 
-#define MAX_SIZE 3200
+#define MAX_SIZE 2000
 #define SUB_SIZE 100
 
 // matrix sizes

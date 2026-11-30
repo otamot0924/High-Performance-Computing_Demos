@@ -2,7 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#define N 100000000 // 100M
+#define N 100000000 // 1億
 #define UNMARKED 0
 #define MARKED 1
 
