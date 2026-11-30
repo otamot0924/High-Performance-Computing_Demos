@@ -107,6 +107,7 @@ static bool FixDP(
          * 若它目前不是已知 BLACK，就可以嘗試忽略這一格，
          * 再判斷前 i-1 格是否能符合前 j 個提示。
          */
+        // ignore white, see as empty
         if (line[i - 1] != BLACK &&
             FixDP(line, clue, i - 1, j, memo)) {
             result = true;
@@ -116,6 +117,7 @@ static bool FixDP(
          * 情況二：
          * 第 j-1 個黑塊結束於第 i-1 格。
          */
+        // black at the edge
         if (!result) {
             int blockLength = clue->clue[j - 1];
             int blockStart = i - blockLength;
@@ -209,7 +211,106 @@ bool IsLineFixable(
         clue->count,
         memo);
 }
-LineResult SolveLine(const CellState line[BOARD_SIZE], const Clue *clue);
+
+LineResult SolveLine(
+    const CellState line[BOARD_SIZE],
+    const Clue *clue)
+{
+
+    LineResult result;
+
+    /*
+     * 先初始化成不可行。
+     * 若中途發現錯誤或矛盾，就可以直接回傳。
+     */
+    result.feasible = false;
+
+    for (int i = 0; i < BOARD_SIZE; i++) {
+        result.cells[i] = UNKNOWN;
+    }
+
+    if (line == NULL || clue == NULL) {
+        return result;
+    }
+
+    /*
+     * 先檢查原始 line 是否至少有一種合法完成方式。
+     */
+    if (!IsLineFixable(line, clue)) {
+        return result;
+    }
+
+    result.feasible = true;
+
+    for (int i = 0; i < BOARD_SIZE; i++) {
+
+        /*
+         * 已經確定的格子不需要再次探測。
+         * 由於整條 line 已經通過 IsLineFixable()，
+         * 可以直接保留原狀態。
+         */
+        if (line[i] == BLACK || line[i] == EMPTY) {
+            result.cells[i] = line[i];
+            continue;
+        }
+
+        /*
+         * line[i] 是 UNKNOWN。
+         * 分別測試 BLACK 和 EMPTY。
+         */
+        CellState testLine[BOARD_SIZE];
+
+        memcpy(testLine, line, sizeof(testLine));
+        testLine[i] = BLACK;
+
+        bool blackFeasible = IsLineFixable(testLine, clue);
+
+        memcpy(testLine, line, sizeof(testLine));
+        testLine[i] = EMPTY;
+
+        bool emptyFeasible = IsLineFixable(testLine, clue);
+
+        if (blackFeasible && emptyFeasible) {
+            /*
+             * 兩種都存在合法完成方式，因此目前無法確定。
+             */
+            result.cells[i] = UNKNOWN;
+        }
+        else if (blackFeasible) {
+            /*
+             * BLACK 可行、EMPTY 不可行，因此必定為 BLACK。
+             */
+            result.cells[i] = BLACK;
+        }
+        else if (emptyFeasible) {
+            /*
+             * EMPTY 可行、BLACK 不可行，因此必定為 EMPTY。
+             */
+            result.cells[i] = EMPTY;
+        }
+        else {
+            /*
+             * 理論上不應發生。
+             *
+             * 因為前面已經確認原始 line 可行，而 UNKNOWN
+             * 至少應該可以選擇 BLACK 或 EMPTY 其中之一。
+             *
+             * 若發生，通常代表 IsLineFixable() 有錯誤，
+             * 或輸入包含非法 CellState。
+             */
+            result.feasible = false;
+
+            for (int j = 0; j < BOARD_SIZE; j++) {
+                result.cells[j] = UNKNOWN;
+            }
+
+            return result;
+        }
+    }
+
+    return result;
+
+}
 
 Puzzle *CreatePuzzle() {
 
@@ -364,7 +465,7 @@ void PrintBoard(Puzzle *puzzle) {
 
 }
 
-void PrintLine(CellState line[BOARD_SIZE]) {
+void PrintLine(const CellState line[BOARD_SIZE]) {
 
     for (int i = 0; i < BOARD_SIZE; i++) {
 
@@ -484,6 +585,130 @@ static void TestIsLineFixable(void)
            !IsLineFixable(line, &clue) ? "PASS" : "FAIL");
 }
 
+static void TestSolveLine1(void) {
+
+    CellState line[BOARD_SIZE];
+    Clue clue = {0};
+
+    FillLine(line, EMPTY);
+
+    line[0] = UNKNOWN;
+    line[1] = UNKNOWN;
+    line[2] = UNKNOWN;
+
+    clue.count = 1;
+    clue.clue[0] = 3;
+
+    LineResult result = SolveLine(line, &clue);
+
+    printf("Test SolveLine 1\n");
+    printf("Input:  ");
+    PrintLine(line);
+
+    printf("Result: ");
+
+    if (result.feasible) {
+        PrintLine(result.cells);
+    }
+    else {
+        printf("not feasible\n");
+    }
+}
+
+static void TestSolveLine2(void) {
+
+    CellState line[BOARD_SIZE];
+    Clue clue = {0};
+
+    FillLine(line, UNKNOWN);
+
+    clue.count = 1;
+    clue.clue[0] = 24;
+
+    LineResult result = SolveLine(line, &clue);
+
+    printf("Test SolveLine 2\n");
+    printf("Input:  ");
+    PrintLine(line);
+
+    printf("Result: ");
+
+    if (result.feasible) {
+        PrintLine(result.cells);
+    }
+    else {
+        printf("not feasible\n");
+    }
+}
+
+static void TestSolveLine3(void) {
+
+    CellState line[BOARD_SIZE];
+    Clue clue = {0};
+
+    FillLine(line, UNKNOWN);
+
+    clue.count = 0;
+
+    LineResult result = SolveLine(line, &clue);
+
+    printf("Test SolveLine 3\n");
+    printf("Input:  ");
+    PrintLine(line);
+
+    printf("Result: ");
+
+    if (result.feasible) {
+        PrintLine(result.cells);
+    }
+    else {
+        printf("not feasible\n");
+    }
+}
+
+static void TestSolveLine4(void) {
+    
+    CellState line[BOARD_SIZE];
+    Clue clue = {0};
+
+    FillLine(line, EMPTY);
+
+    line[0] = BLACK;
+    line[1] = EMPTY;
+    line[2] = BLACK;
+
+    clue.count = 1;
+    clue.clue[0] = 3;
+
+    LineResult result = SolveLine(line, &clue);
+
+    printf("Test SolveLine 4: %s\n",
+           result.feasible
+               ? "FAIL"
+               : "PASS");
+}
+
+static void TestSolveLine(void) {
+    TestSolveLine1();
+    TestSolveLine2();
+    TestSolveLine3();
+    TestSolveLine4();
+}
+
+void PrintLineResult(const LineResult *result) {
+    
+    if (result == NULL) {
+        return;
+    }
+
+    if (!result->feasible) {
+        printf("not feasible\n");
+        return;
+    }
+
+    PrintLine(result->cells);
+}
+
 int main(void) {
 
     input = fopen("nonogram_input.txt", "r");
@@ -504,18 +729,16 @@ int main(void) {
     }
     CellState line[BOARD_SIZE];
 
-    TestIsLineFixable();
+    // TestIsLineFixable();
 
-    ReadClues(1, puzzle);
-    // PrintBoard(puzzle);
-    CopyRowToLine(puzzle, 0, line);
+    // bool fixable = IsLineFixable(
+    //     line,
+    //     &puzzle->rowClues[0]);
 
-    bool fixable = IsLineFixable(
-        line,
-        &puzzle->rowClues[0]);
+    // printf("row 0 is %s\n",
+    //     fixable ? "fixable" : "not fixable");
 
-    printf("row 0 is %s\n",
-        fixable ? "fixable" : "not fixable");
+    TestSolveLine();
 
     clock_t end = clock();
 
