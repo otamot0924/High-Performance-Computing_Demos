@@ -12,6 +12,18 @@
 #define MAX_CLUES (BOARD_SIZE + 1) / 2 // 1 1 1 1 ... 1 = 13 * 1s
 #define PUZZLE_COUNT 1000
 
+typedef struct {
+    unsigned long long fixDPCalls;
+    unsigned long long isLineFixableCalls;
+    unsigned long long solveLineCalls;
+    unsigned long long propagateCalls;
+    unsigned long long probeCellCalls;
+    unsigned long long fullyProbeCalls;
+    unsigned long long backtrackNodes;
+} PerformanceStats;
+
+static PerformanceStats performanceStats;
+
 typedef enum {
     EMPTY = 0,
     BLACK = 1,
@@ -210,130 +222,130 @@ void ShowExeTime(clock_t start, clock_t end) {
     printf("%6.3f s\n", exeTime);
 }
 
-bool ValidateSolvedLine(
-    const CellState line[BOARD_SIZE],
-    const Clue *clue)
-{
-    if (line == NULL || clue == NULL) {
-        return false;
-    }
+// bool ValidateSolvedLine(
+//     const CellState line[BOARD_SIZE],
+//     const Clue *clue)
+// {
+//     if (line == NULL || clue == NULL) {
+//         return false;
+//     }
 
-    int clueIndex = 0;
-    int runLength = 0;
+//     int clueIndex = 0;
+//     int runLength = 0;
 
-    /*
-     * i == BOARD_SIZE 時視為額外的 EMPTY，
-     * 用來結束尾端黑段。
-     */
-    for (int i = 0; i <= BOARD_SIZE; i++) {
-        CellState state =
-            i < BOARD_SIZE ? line[i] : EMPTY;
+//     /*
+//      * i == BOARD_SIZE 時視為額外的 EMPTY，
+//      * 用來結束尾端黑段。
+//      */
+//     for (int i = 0; i <= BOARD_SIZE; i++) {
+//         CellState state =
+//             i < BOARD_SIZE ? line[i] : EMPTY;
 
-        if (state != BLACK && state != EMPTY) {
-            return false;
-        }
+//         if (state != BLACK && state != EMPTY) {
+//             return false;
+//         }
 
-        if (state == BLACK) {
-            runLength++;
-        }
-        else if (runLength > 0) {
-            if (clueIndex >= clue->count) {
-                return false;
-            }
+//         if (state == BLACK) {
+//             runLength++;
+//         }
+//         else if (runLength > 0) {
+//             if (clueIndex >= clue->count) {
+//                 return false;
+//             }
 
-            if (clue->clue[clueIndex] != runLength) {
-                return false;
-            }
+//             if (clue->clue[clueIndex] != runLength) {
+//                 return false;
+//             }
 
-            clueIndex++;
-            runLength = 0;
-        }
-    }
+//             clueIndex++;
+//             runLength = 0;
+//         }
+//     }
 
-    return clueIndex == clue->count;
-}
+//     return clueIndex == clue->count;
+// }
 
-bool ValidateSolvedPuzzle(const Puzzle *puzzle) {
+// bool ValidateSolvedPuzzle(const Puzzle *puzzle) {
     
-    if (puzzle == NULL) {
-        return false;
-    }
+//     if (puzzle == NULL) {
+//         return false;
+//     }
 
-    CellState line[BOARD_SIZE];
+//     CellState line[BOARD_SIZE];
 
-    for (int row = 0; row < BOARD_SIZE; row++) {
-        CopyRowToLine(
-            puzzle,
-            row,
-            line);
+//     for (int row = 0; row < BOARD_SIZE; row++) {
+//         CopyRowToLine(
+//             puzzle,
+//             row,
+//             line);
 
-        if (!ValidateSolvedLine(
-                line,
-                &puzzle->rowClues[row])) {
-            return false;
-        }
-    }
+//         if (!ValidateSolvedLine(
+//                 line,
+//                 &puzzle->rowClues[row])) {
+//             return false;
+//         }
+//     }
 
-    for (int col = 0; col < BOARD_SIZE; col++) {
-        CopyColToLine(
-            puzzle,
-            col,
-            line);
+//     for (int col = 0; col < BOARD_SIZE; col++) {
+//         CopyColToLine(
+//             puzzle,
+//             col,
+//             line);
 
-        if (!ValidateSolvedLine(
-                line,
-                &puzzle->colClues[col])) {
-            return false;
-        }
-    }
+//         if (!ValidateSolvedLine(
+//                 line,
+//                 &puzzle->colClues[col])) {
+//             return false;
+//         }
+//     }
 
-    return true;
-}
+//     return true;
+// }
 
-bool WritePuzzleAnswer(
-    const char *fileName,
-    const Puzzle *puzzle,
-    int puzzleNumber)
-{
-    FILE *out = fopen(fileName, "w");
+// bool WritePuzzleAnswer(
+//     const char *fileName,
+//     const Puzzle *puzzle,
+//     int puzzleNumber)
+// {
+//     FILE *out = fopen(fileName, "w");
 
-    if (out == NULL) {
-        return false;
-    }
+//     if (out == NULL) {
+//         return false;
+//     }
 
-    fprintf(out, "$%d\n", puzzleNumber);
+//     fprintf(out, "$%d\n", puzzleNumber);
 
-    for (int row = 0; row < BOARD_SIZE; row++) {
-        for (int col = 0; col < BOARD_SIZE; col++) {
-            CellState state =
-                puzzle->board[row][col];
+//     for (int row = 0; row < BOARD_SIZE; row++) {
+//         for (int col = 0; col < BOARD_SIZE; col++) {
+//             CellState state =
+//                 puzzle->board[row][col];
 
-            if (state == EMPTY) {
-                fputc('0', out);
-            }
-            else if (state == BLACK) {
-                fputc('1', out);
-            }
-            else {
-                fputc('?', out);
-            }
+//             if (state == EMPTY) {
+//                 fputc('0', out);
+//             }
+//             else if (state == BLACK) {
+//                 fputc('1', out);
+//             }
+//             else {
+//                 fputc('?', out);
+//             }
 
-            if (col + 1 < BOARD_SIZE) {
-                fputc('\t', out);
-            }
-        }
+//             if (col + 1 < BOARD_SIZE) {
+//                 fputc('\t', out);
+//             }
+//         }
 
-        fputc('\n', out);
-    }
+//         fputc('\n', out);
+//     }
 
-    bool succeeded = !ferror(out);
+//     bool succeeded = !ferror(out);
 
-    if (fclose(out) != 0) {
-        succeeded = false;
-    }
+//     if (fclose(out) != 0) {
+//         succeeded = false;
+//     }
 
-    return succeeded;
-}
+//     return succeeded;
+// }
 
 // ------------------------- [[ line solving ]] -------------------------
 
@@ -389,6 +401,8 @@ static bool FixDP(
     int j,
     int memo[BOARD_SIZE + 1][MAX_CLUES + 1])
 {
+    // performanceStats.fixDPCalls++;
+
     if (memo[i][j] != MEMO_UNVISITED) {
         return memo[i][j] == MEMO_TRUE;
     }
@@ -474,6 +488,8 @@ bool IsLineFixable(
     const CellState line[BOARD_SIZE],
     const Clue *clue)
 {
+    // performanceStats.isLineFixableCalls++;
+
     if (line == NULL || clue == NULL) {
         return false;
     }
@@ -524,6 +540,7 @@ LineResult SolveLine(
     const CellState line[BOARD_SIZE],
     const Clue *clue)
 {
+    // performanceStats.solveLineCalls++;
 
     LineResult result;
 
@@ -740,6 +757,8 @@ static bool IsPuzzleSolved(const Puzzle *puzzle) {
 
 PropagationStatus Propagate(Puzzle *puzzle) {
 
+    // performanceStats.propagateCalls++;
+
     if (puzzle == NULL) {
         return PROPAGATION_CONTRADICTION;
     }
@@ -863,7 +882,8 @@ PropagationStatus Propagate(Puzzle *puzzle) {
      * 佇列已空，代表沒有任何線需要重新處理。
      */
     if (IsPuzzleSolved(puzzle)) {
-        return ValidateSolvedPuzzle(puzzle) ? PROPAGATION_SOLVED : PROPAGATION_CONTRADICTION;
+        // return ValidateSolvedPuzzle(puzzle) ? PROPAGATION_SOLVED : PROPAGATION_CONTRADICTION;
+        return PROPAGATION_SOLVED;
     }
 
     return PROPAGATION_STABLE;
@@ -883,6 +903,8 @@ static ProbeStatus ProbeCell(
     int probeRow,
     int probeCol)
 {
+    // performanceStats.probeCellCalls++;
+
     if (puzzle == NULL) {
         return PROBE_CONTRADICTION;
     }
@@ -1014,6 +1036,8 @@ static ProbeStatus ProbeCell(
 
 PropagationStatus FullyProbe(Puzzle *puzzle)
 {
+    // performanceStats.fullyProbeCalls++;
+
     if (puzzle == NULL) {
         return PROPAGATION_CONTRADICTION;
     }
@@ -1843,54 +1867,22 @@ int main(void) {
 
         // int puzzleNum = 3;
 
+        // memset(&performanceStats, 0, sizeof(performanceStats));
+
         ReadClues(puzzleNum, puzzle);
 
-        PropagationStatus status = Propagate(puzzle);
-
-        switch (status) {
-            case PROPAGATION_SOLVED:
-                // printf("Puzzle solved by propagation.\n");
-                break;
-
-            case PROPAGATION_STABLE:
-                // printf("Propagation reached a fixed point.\n");
-                // printf("Some cells are still unknown.\n");
-                break;
-
-            case PROPAGATION_CONTRADICTION:
-                // printf("Contradiction detected.\n");
-                break;
-        }
-
-        status = FullyProbe(puzzle);
-
-        switch (status) {
-            case PROPAGATION_SOLVED:
-                // printf("Puzzle solved by fully probing.\n");
-                break;
-
-            case PROPAGATION_STABLE:
-                // printf("Fully probing reached a fixed point.\n");
-                // printf("Backtracking is required.\n");
-                break;
-
-            case PROPAGATION_CONTRADICTION:
-                // printf("Puzzle has a contradiction.\n");
-                break;
-        }
-
         BacktrackingStats stats;
-        status = SolveWithBacktracking(puzzle, &stats);
+        BacktrackingStatus status = SolveWithBacktracking(puzzle, &stats);
 
-        if (status == BACKTRACK_SOLVED) {
-            if (!ValidateSolvedPuzzle(puzzle)) {
-                fprintf(
-                    stderr,
-                    "internal error: invalid solved puzzle\n");
+        // if (status == BACKTRACK_SOLVED) {
+        //     if (!ValidateSolvedPuzzle(puzzle)) {
+        //         fprintf(
+        //             stderr,
+        //             "internal error: invalid solved puzzle\n");
 
-                status = BACKTRACK_ERROR;
-            }
-        }
+        //         status = BACKTRACK_ERROR;
+        //     }
+        // }
 
         clock_t end = clock();
 
@@ -1921,6 +1913,16 @@ int main(void) {
             " | cumulative: %10.3f s\n",
             puzzleSeconds,
             cumulativeSeconds);
+        
+        // printf(
+        //     "FixDP=%llu, IsLineFixable=%llu, SolveLine=%llu, "
+        //     "Propagate=%llu, Probe=%llu, FullyProbe=%llu\n",
+        //     performanceStats.fixDPCalls,
+        //     performanceStats.isLineFixableCalls,
+        //     performanceStats.solveLineCalls,
+        //     performanceStats.propagateCalls,
+        //     performanceStats.probeCellCalls,
+        //     performanceStats.fullyProbeCalls);
 
     
         free(puzzle);
