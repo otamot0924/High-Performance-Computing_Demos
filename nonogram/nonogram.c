@@ -745,6 +745,217 @@ PropagationStatus Propagate(Puzzle *puzzle) {
     return PROPAGATION_STABLE;
 }
 
+// ------------------------- [[ fully probing ]] -------------------------
+
+typedef enum {
+    PROBE_CONTRADICTION, // no ans
+    PROBE_NO_CHANGE, // no new info
+    PROBE_CHANGED, // updated
+    PROBE_SOLVED // solved
+} ProbeStatus;
+
+static ProbeStatus ProbeCell(
+    Puzzle *puzzle,
+    int probeRow,
+    int probeCol)
+{
+    if (puzzle == NULL) {
+        return PROBE_CONTRADICTION;
+    }
+
+    if (probeRow < 0 || probeRow >= BOARD_SIZE ||
+        probeCol < 0 || probeCol >= BOARD_SIZE) {
+        return PROBE_CONTRADICTION;
+    }
+
+    /*
+     * 只有 UNKNOWN 才需要探測。
+     */
+    if (puzzle->board[probeRow][probeCol] != UNKNOWN) {
+        return PROBE_NO_CHANGE;
+    }
+
+    /*
+     * Puzzle 內部只有固定大小陣列，沒有動態指標，
+     * 因此可以直接用 struct assignment 複製。
+     */
+    Puzzle blackBranch = *puzzle;
+    Puzzle emptyBranch = *puzzle;
+
+    blackBranch.board[probeRow][probeCol] = BLACK;
+    emptyBranch.board[probeRow][probeCol] = EMPTY;
+
+    PropagationStatus blackStatus =
+        Propagate(&blackBranch);
+
+    PropagationStatus emptyStatus =
+        Propagate(&emptyBranch);
+
+    bool blackContradiction =
+        blackStatus == PROPAGATION_CONTRADICTION;
+
+    bool emptyContradiction =
+        emptyStatus == PROPAGATION_CONTRADICTION;
+
+    /*
+     * BLACK 與 EMPTY 都不可行。
+     *
+     * 一個格子只能是 BLACK 或 EMPTY，
+     * 所以兩邊都失敗代表原棋盤無解。
+     */
+    if (blackContradiction && emptyContradiction) {
+        return PROBE_CONTRADICTION;
+    }
+
+    /*
+     * BLACK 分支矛盾，因此該格必定是 EMPTY。
+     *
+     * emptyBranch 已經執行過 Propagate()，
+     * 可以直接把整個分支複製回原棋盤。
+     */
+    if (blackContradiction) {
+        *puzzle = emptyBranch;
+
+        if (emptyStatus == PROPAGATION_SOLVED) {
+            return PROBE_SOLVED;
+        }
+
+        return PROBE_CHANGED;
+    }
+
+    /*
+     * EMPTY 分支矛盾，因此該格必定是 BLACK。
+     */
+    if (emptyContradiction) {
+        *puzzle = blackBranch;
+
+        if (blackStatus == PROPAGATION_SOLVED) {
+            return PROBE_SOLVED;
+        }
+
+        return PROBE_CHANGED;
+    }
+
+    /*
+     * 兩個分支都可行。
+     *
+     * 比較兩個分支的整張棋盤：
+     * 若某格在兩邊得到相同的確定狀態，
+     * 該狀態不受探測格選擇影響，因此可寫回原棋盤。
+     */
+    bool changed = false;
+
+    for (int row = 0; row < BOARD_SIZE; row++) {
+        for (int col = 0; col < BOARD_SIZE; col++) {
+            CellState blackState =
+                blackBranch.board[row][col];
+
+            CellState emptyState =
+                emptyBranch.board[row][col];
+
+            if (blackState == emptyState &&
+                blackState != UNKNOWN &&
+                puzzle->board[row][col] == UNKNOWN) {
+
+                puzzle->board[row][col] = blackState;
+                changed = true;
+            }
+        }
+    }
+
+    /*
+     * 兩個分支沒有共同的新資訊。
+     */
+    if (!changed) {
+        return PROBE_NO_CHANGE;
+    }
+
+    /*
+     * 將共同資訊寫回後，再對原棋盤執行傳播。
+     *
+     * 共同資訊可能讓其他 rows/columns 產生更多資訊。
+     */
+    PropagationStatus status = Propagate(puzzle);
+
+    if (status == PROPAGATION_CONTRADICTION) {
+        return PROBE_CONTRADICTION;
+    }
+
+    if (status == PROPAGATION_SOLVED) {
+        return PROBE_SOLVED;
+    }
+
+    return PROBE_CHANGED;
+}
+
+PropagationStatus FullyProbe(Puzzle *puzzle)
+{
+    if (puzzle == NULL) {
+        return PROPAGATION_CONTRADICTION;
+    }
+
+    /*
+     * 確保開始探測前，棋盤已先傳播到固定點。
+     */
+    PropagationStatus propagationStatus =
+        Propagate(puzzle);
+
+    if (propagationStatus == PROPAGATION_CONTRADICTION) {
+        return PROPAGATION_CONTRADICTION;
+    }
+
+    if (propagationStatus == PROPAGATION_SOLVED) {
+        return PROPAGATION_SOLVED;
+    }
+
+    while (true) {
+        bool changed = false;
+
+        for (int row = 0; row < BOARD_SIZE; row++) {
+            for (int col = 0; col < BOARD_SIZE; col++) {
+                if (puzzle->board[row][col] != UNKNOWN) {
+                    continue;
+                }
+
+                ProbeStatus probeStatus =
+                    ProbeCell(puzzle, row, col);
+
+                if (probeStatus == PROBE_CONTRADICTION) {
+                    return PROPAGATION_CONTRADICTION;
+                }
+
+                if (probeStatus == PROBE_SOLVED) {
+                    return PROPAGATION_SOLVED;
+                }
+
+                if (probeStatus == PROBE_CHANGED) {
+                    changed = true;
+
+                    /*
+                     * 棋盤已經改變，先停止這一輪掃描。
+                     *
+                     * 下一輪重新從 row 0、col 0 開始，
+                     * 確保後續所有探測都基於最新棋盤。
+                     */
+                    break;
+                }
+            }
+
+            if (changed) {
+                break;
+            }
+        }
+
+        /*
+         * 完整掃過所有 UNKNOWN，
+         * 但沒有取得新資訊，代表完全探測已到固定點。
+         */
+        if (!changed) {
+            return PROPAGATION_STABLE;
+        }
+    }
+}
+
 // ------------------------- [[ testing ]] -------------------------
 
 static void FillLine(
@@ -1065,6 +1276,72 @@ static void TestPropagation(void) {
     TestPropagationContradiction();
 }
 
+static void TestFullyProbeSolved(void) {
+
+    Puzzle puzzle;
+    InitializeUnknownBoard(&puzzle);
+
+    puzzle.rowClues[0].count = 1;
+    puzzle.rowClues[0].clue[0] = 25;
+
+    for (int col = 0; col < BOARD_SIZE; col++) {
+        puzzle.colClues[col].count = 1;
+        puzzle.colClues[col].clue[0] = 1;
+    }
+
+    PropagationStatus status = FullyProbe(&puzzle);
+
+    printf("TestFullyProbeSolved: %s\n",
+           status == PROPAGATION_SOLVED
+               ? "PASS"
+               : "FAIL");
+}
+
+static void TestFullyProbeStable(void) {
+
+    Puzzle puzzle;
+    InitializeUnknownBoard(&puzzle);
+
+    for (int i = 0; i < BOARD_SIZE; i++) {
+        puzzle.rowClues[i].count = 1;
+        puzzle.rowClues[i].clue[0] = 1;
+
+        puzzle.colClues[i].count = 1;
+        puzzle.colClues[i].clue[0] = 1;
+    }
+
+    PropagationStatus status = FullyProbe(&puzzle);
+
+    printf("TestFullyProbeStable: %s\n",
+           status == PROPAGATION_STABLE
+               ? "PASS"
+               : "FAIL");
+}
+
+static void TestFullyProbeContradiction(void) {
+
+    Puzzle puzzle;
+    InitializeUnknownBoard(&puzzle);
+
+    /*
+     * 所有提示都是空，但棋盤上已有 BLACK。
+     */
+    puzzle.board[0][0] = BLACK;
+
+    PropagationStatus status = FullyProbe(&puzzle);
+
+    printf("TestFullyProbeContradiction: %s\n",
+           status == PROPAGATION_CONTRADICTION
+               ? "PASS"
+               : "FAIL");
+}
+
+static void TestFullyProbe(void) {
+    TestFullyProbeSolved();
+    TestFullyProbeStable();
+    TestFullyProbeContradiction();
+}
+
 // ------------------------- [[ main function ]] -------------------------
 
 int main(void) {
@@ -1097,6 +1374,7 @@ int main(void) {
 
     // TestSolveLine();
     // TestPropagation();
+    // TestFullyProbe();
 
     ReadClues(1, puzzle);
 
@@ -1117,8 +1395,25 @@ int main(void) {
             break;
     }
 
+    status = FullyProbe(puzzle);
+
+    switch (status) {
+        case PROPAGATION_SOLVED:
+            printf("Puzzle solved by fully probing.\n");
+            break;
+
+        case PROPAGATION_STABLE:
+            printf("Fully probing reached a fixed point.\n");
+            printf("Backtracking is required.\n");
+            break;
+
+        case PROPAGATION_CONTRADICTION:
+            printf("Puzzle has a contradiction.\n");
+            break;
+    }
+
     clock_t end = clock();
-    
+
     PrintBoard(puzzle);
     ShowExeTime(start, end);
     
