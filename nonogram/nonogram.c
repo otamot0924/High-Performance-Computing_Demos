@@ -45,7 +45,7 @@ Puzzle *CreatePuzzle() {
 
     }
 
-    printf("puzzle created\n");
+    // printf("puzzle created\n");
 
     return puzzle;
 
@@ -83,7 +83,7 @@ void CopyColToLine(const Puzzle *puzzle, int col, CellState line[BOARD_SIZE]) {
 // read clues for current puzzle, former 25 = row clues, later 25 = col clues
 void ReadClues(int puzzleNum, Puzzle *puzzle) {
 
-    printf("reading clues for puzzle number: %d\n", puzzleNum);
+    // printf("reading clues for puzzle number: %d\n", puzzleNum);
 
     char line[256];
 
@@ -145,7 +145,7 @@ void ReadClues(int puzzleNum, Puzzle *puzzle) {
 
                     }
 
-                    printf("clues read successfully for puzzle number: %d\n", puzzleNum);
+                    // printf("clues read successfully for puzzle number: %d\n", puzzleNum);
                     
                     break;
 
@@ -1796,105 +1796,156 @@ int main(void) {
         return EXIT_FAILURE;
     }
 
-    clock_t start = clock();
+    // FILE *output = fopen("nonogram_output.txt", "w");
 
-    Puzzle *puzzle = CreatePuzzle();
+    // if (output == NULL) {
+    //     fprintf(stderr, "error opening nonogram_output.txt\n");
+    //     fclose(input);
+    //     return EXIT_FAILURE;
+    // }
 
-    if (puzzle == NULL) {
-        fprintf(stderr, "failed to allocate puzzle\n");
-        fclose(input);
-        return EXIT_FAILURE;
-    }
+    // fclose(output);
 
-    // TestIsLineFixable();
+    clock_t totalStart = clock();
 
-    // bool fixable = IsLineFixable(
-    //     line,
-    //     &puzzle->rowClues[0]);
+    int solvedCount = 0;
+    int noSolutionCount = 0;
+    int errorCount = 0;
 
-    // printf("row 0 is %s\n",
-    //     fixable ? "fixable" : "not fixable");
+    for (int puzzleNum = 1; puzzleNum <= PUZZLE_COUNT; puzzleNum++) {
 
-    // TestSolveLine();
-    // TestPropagation();
-    // TestFullyProbe();
-    // TestBacktracking();
+        clock_t start = clock();
+        Puzzle *puzzle = CreatePuzzle();
 
-    int puzzleNum = 3;
-
-    ReadClues(puzzleNum, puzzle);
-
-    PropagationStatus status = Propagate(puzzle);
-
-    switch (status) {
-        case PROPAGATION_SOLVED:
-            printf("Puzzle solved by propagation.\n");
-            break;
-
-        case PROPAGATION_STABLE:
-            printf("Propagation reached a fixed point.\n");
-            printf("Some cells are still unknown.\n");
-            break;
-
-        case PROPAGATION_CONTRADICTION:
-            printf("Contradiction detected.\n");
-            break;
-    }
-
-    status = FullyProbe(puzzle);
-
-    switch (status) {
-        case PROPAGATION_SOLVED:
-            printf("Puzzle solved by fully probing.\n");
-            break;
-
-        case PROPAGATION_STABLE:
-            printf("Fully probing reached a fixed point.\n");
-            printf("Backtracking is required.\n");
-            break;
-
-        case PROPAGATION_CONTRADICTION:
-            printf("Puzzle has a contradiction.\n");
-            break;
-    }
-
-    BacktrackingStats stats;
-    status = SolveWithBacktracking(puzzle, &stats);
-
-    if (status == BACKTRACK_SOLVED) {
-        if (!ValidateSolvedPuzzle(puzzle)) {
+        if (puzzle == NULL) {
             fprintf(
                 stderr,
-                "internal error: invalid solved puzzle\n");
+                "Puzzle %d: failed to allocate puzzle\n",
+                puzzleNum);
 
-            status = BACKTRACK_ERROR;
+            errorCount++;
+            break;
         }
+
+        // TestIsLineFixable();
+
+        // bool fixable = IsLineFixable(
+        //     line,
+        //     &puzzle->rowClues[0]);
+
+        // printf("row 0 is %s\n",
+        //     fixable ? "fixable" : "not fixable");
+
+        // TestSolveLine();
+        // TestPropagation();
+        // TestFullyProbe();
+        // TestBacktracking();
+
+        // int puzzleNum = 3;
+
+        ReadClues(puzzleNum, puzzle);
+
+        PropagationStatus status = Propagate(puzzle);
+
+        switch (status) {
+            case PROPAGATION_SOLVED:
+                // printf("Puzzle solved by propagation.\n");
+                break;
+
+            case PROPAGATION_STABLE:
+                // printf("Propagation reached a fixed point.\n");
+                // printf("Some cells are still unknown.\n");
+                break;
+
+            case PROPAGATION_CONTRADICTION:
+                // printf("Contradiction detected.\n");
+                break;
+        }
+
+        status = FullyProbe(puzzle);
+
+        switch (status) {
+            case PROPAGATION_SOLVED:
+                // printf("Puzzle solved by fully probing.\n");
+                break;
+
+            case PROPAGATION_STABLE:
+                // printf("Fully probing reached a fixed point.\n");
+                // printf("Backtracking is required.\n");
+                break;
+
+            case PROPAGATION_CONTRADICTION:
+                // printf("Puzzle has a contradiction.\n");
+                break;
+        }
+
+        BacktrackingStats stats;
+        status = SolveWithBacktracking(puzzle, &stats);
+
+        if (status == BACKTRACK_SOLVED) {
+            if (!ValidateSolvedPuzzle(puzzle)) {
+                fprintf(
+                    stderr,
+                    "internal error: invalid solved puzzle\n");
+
+                status = BACKTRACK_ERROR;
+            }
+        }
+
+        clock_t end = clock();
+
+        double puzzleSeconds = (double)(end - start) / CLOCKS_PER_SEC;
+        double cumulativeSeconds = (double)(end - totalStart) / CLOCKS_PER_SEC;
+
+        switch (status) {
+            case BACKTRACK_SOLVED:
+                printf("SOLVED      ");
+                solvedCount++;
+                break;
+
+            case BACKTRACK_NO_SOLUTION:
+                printf("NO SOLUTION ");
+                noSolutionCount++;
+                break;
+
+            case BACKTRACK_ERROR:
+                printf("ERROR       ");
+                errorCount++;
+                break;
+        }
+
+        printf("Puzzle %4d ", puzzleNum);
+
+        printf(
+            "| puzzle: %9.3f s"
+            " | cumulative: %10.3f s\n",
+            puzzleSeconds,
+            cumulativeSeconds);
+
+    
+        free(puzzle);
+
     }
-
-    switch (status) {
-        case BACKTRACK_SOLVED:
-            printf("Puzzle solved.\n");
-            PrintBoard(puzzle);
-            break;
-
-        case BACKTRACK_NO_SOLUTION:
-            printf("Puzzle has no solution.\n");
-            break;
-
-        case BACKTRACK_ERROR:
-            printf("An error occurred while solving.\n");
-            break;
-    }
-
-    clock_t end = clock();
 
     // PrintBoard(puzzle);
-    ShowExeTime(start, end);
-    WritePuzzleAnswer("nonogram_output.txt", puzzle, puzzleNum);
-    
-    free(puzzle);
+    // ShowExeTime(start, end);
+    // WritePuzzleAnswer("nonogram_output.txt", puzzle, puzzleNum);
+
+    clock_t totalEnd = clock();
+
+    double totalSeconds =
+        (double)(totalEnd - totalStart) /
+        CLOCKS_PER_SEC;
+
+    printf("\n");
+    printf("========================================\n");
+    printf("Finished %d puzzles\n", PUZZLE_COUNT);
+    printf("Solved      : %d\n", solvedCount);
+    printf("No solution : %d\n", noSolutionCount);
+    printf("Errors       : %d\n", errorCount);
+    printf("Total time   : %.3f s\n", totalSeconds);
     fclose(input);
     
-    return status == BACKTRACK_SOLVED ? EXIT_SUCCESS : EXIT_FAILURE;
+    return solvedCount == BACKTRACK_SOLVED ? EXIT_SUCCESS : EXIT_FAILURE;
 
 }
