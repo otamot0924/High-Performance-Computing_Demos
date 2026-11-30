@@ -956,6 +956,226 @@ PropagationStatus FullyProbe(Puzzle *puzzle)
     }
 }
 
+// ------------------------- [[ backtracking ]] -------------------------
+
+typedef enum {
+    BACKTRACK_SOLVED,
+    BACKTRACK_NO_SOLUTION,
+    BACKTRACK_ERROR
+} BacktrackingStatus;
+
+typedef struct {
+    unsigned long long nodes;
+    unsigned long long branches;
+    unsigned long long contradictions;
+    int maxDepth;
+} BacktrackingStats;
+
+static bool SelectUnknownCell(
+    const Puzzle *puzzle,
+    int *selectedRow,
+    int *selectedCol)
+{
+    if (puzzle == NULL ||
+        selectedRow == NULL ||
+        selectedCol == NULL) {
+        return false;
+    }
+
+    for (int row = 0; row < BOARD_SIZE; row++) {
+        for (int col = 0; col < BOARD_SIZE; col++) {
+            if (puzzle->board[row][col] == UNKNOWN) {
+                *selectedRow = row;
+                *selectedCol = col;
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+static BacktrackingStatus BacktrackRecursive(
+    Puzzle *puzzle,
+    BacktrackingStats *stats,
+    int depth)
+{
+    if (puzzle == NULL) {
+        return BACKTRACK_ERROR;
+    }
+
+    if (stats != NULL) {
+        stats->nodes++;
+
+        if (depth > stats->maxDepth) {
+            stats->maxDepth = depth;
+        }
+    }
+
+    /*
+     * 每個搜尋節點都先執行：
+     *
+     * Propagation + Fully Probing
+     *
+     * FullyProbe() 本身已經會先呼叫 Propagate()。
+     */
+    PropagationStatus status = FullyProbe(puzzle);
+
+    if (status == PROPAGATION_CONTRADICTION) {
+        if (stats != NULL) {
+            stats->contradictions++;
+        }
+
+        return BACKTRACK_NO_SOLUTION;
+    }
+
+    if (status == PROPAGATION_SOLVED) {
+        return BACKTRACK_SOLVED;
+    }
+
+    /*
+     * 到這裡表示 FullyProbe() 已到達固定點，
+     * 但棋盤仍然有 UNKNOWN。
+     */
+    int row;
+    int col;
+
+    if (!SelectUnknownCell(puzzle, &row, &col)) {
+        /*
+         * 理論上不應發生。
+         *
+         * 如果沒有 UNKNOWN，FullyProbe() 應該已經回傳
+         * PROPAGATION_SOLVED。
+         */
+        return BACKTRACK_ERROR;
+    }
+
+    /*
+     * 保存 FullyProbe() 之後的棋盤狀態。
+     *
+     * 只需要備份 board，因為 clues 在搜尋過程中不會改變。
+     *
+     * 使用 heap 而不是在每層遞迴宣告大型區域陣列，
+     * 可避免深層搜尋消耗過多 stack。
+     */
+    CellState *backup = malloc(sizeof(puzzle->board));
+
+    if (backup == NULL) {
+        return BACKTRACK_ERROR;
+    }
+
+    memcpy(backup, puzzle->board, sizeof(puzzle->board));
+
+    /*
+     * 分支一：假設該格為 BLACK。
+     */
+    if (stats != NULL) {
+        stats->branches++;
+    }
+
+    puzzle->board[row][col] = BLACK;
+
+    BacktrackingStatus blackResult =
+        BacktrackRecursive(puzzle, stats, depth + 1);
+
+    if (blackResult == BACKTRACK_SOLVED) {
+        /*
+         * puzzle 此時已經包含完整答案，不要還原。
+         */
+        free(backup);
+        return BACKTRACK_SOLVED;
+    }
+
+    if (blackResult == BACKTRACK_ERROR) {
+        memcpy(puzzle->board, backup, sizeof(puzzle->board));
+        free(backup);
+        return BACKTRACK_ERROR;
+    }
+
+    /*
+     * BLACK 分支無解，還原到分支前的狀態。
+     */
+    memcpy(puzzle->board, backup, sizeof(puzzle->board));
+
+    /*
+     * 分支二：假設該格為 EMPTY。
+     */
+    if (stats != NULL) {
+        stats->branches++;
+    }
+
+    puzzle->board[row][col] = EMPTY;
+
+    BacktrackingStatus emptyResult =
+        BacktrackRecursive(puzzle, stats, depth + 1);
+
+    if (emptyResult == BACKTRACK_SOLVED) {
+        free(backup);
+        return BACKTRACK_SOLVED;
+    }
+
+    if (emptyResult == BACKTRACK_ERROR) {
+        memcpy(puzzle->board, backup, sizeof(puzzle->board));
+        free(backup);
+        return BACKTRACK_ERROR;
+    }
+
+    /*
+     * BLACK 與 EMPTY 都無解。
+     *
+     * 還原棋盤，通知上一層這個節點無解。
+     */
+    memcpy(puzzle->board, backup, sizeof(puzzle->board));
+    free(backup);
+
+    return BACKTRACK_NO_SOLUTION;
+}
+
+BacktrackingStatus SolveWithBacktracking(
+    Puzzle *puzzle,
+    BacktrackingStats *stats)
+{
+    if (puzzle == NULL) {
+        return BACKTRACK_ERROR;
+    }
+
+    if (stats != NULL) {
+        memset(stats, 0, sizeof(*stats));
+    }
+
+    /*
+     * 保存呼叫求解器以前的棋盤。
+     */
+    CellState *originalBoard = malloc(sizeof(puzzle->board));
+
+    if (originalBoard == NULL) {
+        return BACKTRACK_ERROR;
+    }
+
+    memcpy(
+        originalBoard,
+        puzzle->board,
+        sizeof(puzzle->board));
+
+    BacktrackingStatus result =
+        BacktrackRecursive(puzzle, stats, 0);
+
+    /*
+     * 只有成功時才保留求解結果。
+     *
+     * 無解或發生錯誤時，還原輸入棋盤。
+     */
+    if (result != BACKTRACK_SOLVED) {
+        memcpy(
+            puzzle->board,
+            originalBoard,
+            sizeof(puzzle->board));
+    }
+
+    free(originalBoard);
+    return result;
+}
+
 // ------------------------- [[ testing ]] -------------------------
 
 static void FillLine(
@@ -1342,6 +1562,105 @@ static void TestFullyProbe(void) {
     TestFullyProbeContradiction();
 }
 
+static void TestBacktrackingRequired(void)
+{
+    Puzzle puzzle;
+    InitializeUnknownBoard(&puzzle);
+
+    puzzle.rowClues[0].count = 1;
+    puzzle.rowClues[0].clue[0] = 1;
+
+    puzzle.rowClues[1].count = 1;
+    puzzle.rowClues[1].clue[0] = 1;
+
+    puzzle.colClues[0].count = 1;
+    puzzle.colClues[0].clue[0] = 1;
+
+    puzzle.colClues[1].count = 1;
+    puzzle.colClues[1].clue[0] = 1;
+
+    Puzzle afterProbe = puzzle;
+
+    PropagationStatus probeStatus =
+        FullyProbe(&afterProbe);
+
+    BacktrackingStats stats;
+
+    BacktrackingStatus solveStatus =
+        SolveWithBacktracking(&puzzle, &stats);
+
+    bool passed =
+        probeStatus == PROPAGATION_STABLE &&
+        solveStatus == BACKTRACK_SOLVED &&
+        stats.branches > 0;
+
+    printf(
+        "TestBacktrackingRequired: %s\n",
+        passed ? "PASS" : "FAIL");
+
+    if (solveStatus == BACKTRACK_SOLVED) {
+        PrintBoard(&puzzle);
+    }
+}
+
+static void TestBacktrackingNoSolution(void)
+{
+    Puzzle puzzle;
+    InitializeUnknownBoard(&puzzle);
+
+    puzzle.rowClues[0].count = 1;
+    puzzle.rowClues[0].clue[0] = 1;
+
+    /*
+     * 所有 column clue count 都是 0。
+     */
+
+    BacktrackingStats stats;
+
+    BacktrackingStatus status =
+        SolveWithBacktracking(&puzzle, &stats);
+
+    printf(
+        "TestBacktrackingNoSolution: %s\n",
+        status == BACKTRACK_NO_SOLUTION
+            ? "PASS"
+            : "FAIL");
+}
+
+static void TestBacktrackingAlreadySolvable(void)
+{
+    Puzzle puzzle;
+    InitializeUnknownBoard(&puzzle);
+
+    puzzle.rowClues[0].count = 1;
+    puzzle.rowClues[0].clue[0] = BOARD_SIZE;
+
+    for (int col = 0; col < BOARD_SIZE; col++) {
+        puzzle.colClues[col].count = 1;
+        puzzle.colClues[col].clue[0] = 1;
+    }
+
+    BacktrackingStats stats;
+
+    BacktrackingStatus status =
+        SolveWithBacktracking(&puzzle, &stats);
+
+    bool passed =
+        status == BACKTRACK_SOLVED &&
+        stats.branches == 0;
+
+    printf(
+        "TestBacktrackingAlreadySolvable: %s\n",
+        passed ? "PASS" : "FAIL");
+}
+
+static void TestBacktracking(void)
+{
+    TestBacktrackingRequired();
+    TestBacktrackingNoSolution();
+    TestBacktrackingAlreadySolvable();
+}
+
 // ------------------------- [[ main function ]] -------------------------
 
 int main(void) {
@@ -1375,6 +1694,7 @@ int main(void) {
     // TestSolveLine();
     // TestPropagation();
     // TestFullyProbe();
+    // TestBacktracking();
 
     ReadClues(1, puzzle);
 
@@ -1412,6 +1732,24 @@ int main(void) {
             break;
     }
 
+    BacktrackingStats stats;
+    status = SolveWithBacktracking(puzzle, &stats);
+
+    switch (status) {
+        case BACKTRACK_SOLVED:
+            printf("Puzzle solved.\n");
+            PrintBoard(puzzle);
+            break;
+
+        case BACKTRACK_NO_SOLUTION:
+            printf("Puzzle has no solution.\n");
+            break;
+
+        case BACKTRACK_ERROR:
+            printf("An error occurred while solving.\n");
+            break;
+    }
+
     clock_t end = clock();
 
     PrintBoard(puzzle);
@@ -1419,6 +1757,7 @@ int main(void) {
     
     free(puzzle);
     fclose(input);
-    return EXIT_SUCCESS;
+    
+    return status == BACKTRACK_SOLVED ? EXIT_SUCCESS : EXIT_FAILURE;
 
 }
