@@ -6,12 +6,11 @@
 #include <string.h>
 #include <time.h>
 
+// ------------------------- [[ defining and init ]] -------------------------
+
 #define BOARD_SIZE 25
 #define MAX_CLUES (BOARD_SIZE + 1) / 2 // 1 1 1 1 ... 1 = 13 * 1s
 #define PUZZLE_COUNT 1000
-#define MEMO_UNVISITED -1
-#define MEMO_FALSE 0
-#define MEMO_TRUE 1
 
 typedef enum {
     EMPTY = 0,
@@ -25,11 +24,6 @@ typedef struct {
 } Clue; // description
 
 typedef struct {
-    bool feasible; // has answer or not
-    CellState cells[BOARD_SIZE]; // what it looks
-} LineResult;
-
-typedef struct {
     CellState board[BOARD_SIZE][BOARD_SIZE]; // i = row, j = col
 
     Clue rowClues[BOARD_SIZE];
@@ -37,6 +31,196 @@ typedef struct {
 } Puzzle;
 
 FILE *input;
+
+Puzzle *CreatePuzzle() {
+
+    Puzzle *puzzle = malloc(sizeof(*puzzle));
+
+    // init board to unknown
+    for (int row = 0; row < BOARD_SIZE; row++) {
+
+        for (int col = 0; col < BOARD_SIZE; col++) {
+            puzzle->board[row][col] = UNKNOWN;
+        }
+
+    }
+
+    printf("puzzle created\n");
+
+    return puzzle;
+
+}
+
+CellState GetCell(Puzzle *puzzle, int row, int col) {
+    return puzzle->board[row][col];
+}
+
+void SetBoard(
+    Puzzle *puzzle,
+    int row,
+    int col,
+    CellState state)
+{
+    puzzle->board[row][col] = state;
+}
+
+void CopyRowToLine(Puzzle *puzzle, int row, CellState line[BOARD_SIZE]) {
+
+    for (int col = 0; col < BOARD_SIZE; col++) {
+        line[col] = puzzle->board[row][col];
+    }
+
+}
+
+void CopyColToLine(Puzzle *puzzle, int col, CellState line[BOARD_SIZE]) {
+
+    for (int row = 0; row < BOARD_SIZE; row++) {
+        line[row] = puzzle->board[row][col];
+    }
+    
+}
+
+// read clues for current puzzle, former 25 = row clues, later 25 = col clues
+void ReadClues(int puzzleNum, Puzzle *puzzle) {
+
+    printf("reading clues for puzzle number: %d\n", puzzleNum);
+
+    char line[256];
+
+    // read a line
+    while (fgets(line, sizeof(line), input) != NULL) {
+
+        // puzzle number found
+        if (line[0] == '$') {
+
+            int num = 0;
+
+            if (sscanf(line + 1, "%d", &num) == 1) {
+
+                if (num == puzzleNum) {
+
+                    // store clues (first 25 lines are row clues, later 25 lines are column clues)
+                    for (int i = 0; i < BOARD_SIZE; i++) {
+
+                        // former 25 for row clues
+                        if (fgets(line, sizeof(line), input) == NULL) {
+                            break;
+                        }
+
+                        int clueCount = 0;
+
+                        char *token = strtok(line, "\t\n"); // split line into tokens
+
+                        while (token != NULL && clueCount < MAX_CLUES) {
+
+                            puzzle->rowClues[i].clue[clueCount] = atoi(token);
+                            clueCount++;
+                            token = strtok(NULL, "\t\n");
+
+                        }
+
+                        puzzle->rowClues[i].count = clueCount;
+
+                    }
+
+                    // later 25 for column clues
+                    for (int j = 0; j < BOARD_SIZE; j++) {
+
+                        if (fgets(line, sizeof(line), input) == NULL) {
+                            break;
+                        }
+
+                        int clueCount = 0;
+                        char *token = strtok(line, "\t\n"); // split line into tokens
+
+                        while (token != NULL && clueCount < MAX_CLUES) {
+
+                            puzzle->colClues[j].clue[clueCount] = atoi(token);
+                            clueCount++;
+                            token = strtok(NULL, "\t\n");
+
+                        }
+
+                        puzzle->colClues[j].count = clueCount;
+
+                    }
+
+                    printf("clues read successfully for puzzle number: %d\n", puzzleNum);
+                    
+                    break;
+
+                }
+
+            }
+
+        }
+
+    }
+
+}
+
+void PrintBoard(Puzzle *puzzle) {
+
+    for (int row = 0; row < BOARD_SIZE; row++) {
+
+        for (int col = 0; col < BOARD_SIZE; col++) {
+
+            CellState cell = GetCell(puzzle, row, col);
+
+            if (cell == EMPTY) {
+                printf("0");
+            } else if (cell == BLACK) {
+                printf("1");
+            } else {
+                printf("u");
+            }
+
+            if (col != BOARD_SIZE - 1) {
+                printf("\t");
+            }
+        }
+
+        printf("\n");
+    }
+
+}
+
+void PrintLine(const CellState line[BOARD_SIZE]) {
+
+    for (int i = 0; i < BOARD_SIZE; i++) {
+
+        CellState cell = line[i];
+
+        if (cell == EMPTY) {
+            printf("0");
+        } else if (cell == BLACK) {
+            printf("1");
+        } else {
+            printf("u");
+        }
+        
+    }
+
+    printf("\n");
+
+}
+
+void ShowExeTime(clock_t start, clock_t end) {
+    double exeTime = (double)(end - start) / CLOCKS_PER_SEC;
+    printf("%6.3f s\n", exeTime);
+}
+
+
+// ------------------------- [[ line solving ]] -------------------------
+
+#define MEMO_UNVISITED -1
+#define MEMO_FALSE 0
+#define MEMO_TRUE 1
+
+typedef struct {
+    bool feasible; // has answer or not
+    CellState cells[BOARD_SIZE]; // what it looks
+} LineResult;
 
 // u or 0 >> 0
 static bool CanBeEmpty(
@@ -312,187 +496,256 @@ LineResult SolveLine(
 
 }
 
-Puzzle *CreatePuzzle() {
+// ------------------------- [[ propagation ]] -------------------------
 
-    Puzzle *puzzle = malloc(sizeof(*puzzle));
+#define LINE_TASK_COUNT (BOARD_SIZE * 2)
 
-    // init board to unknown
+static int RowTask(int row) {
+    return row;
+}
+
+static int ColTask(int col) {
+    return BOARD_SIZE + col;
+}
+
+static bool IsRowTask(int task) {
+    return task < BOARD_SIZE;
+}
+
+static int TaskIndex(int task) {
+    if (IsRowTask(task)) {
+        return task;
+    }
+
+    return task - BOARD_SIZE;
+}
+
+typedef enum {
+    PROPAGATION_CONTRADICTION, // at least one line no ans
+    PROPAGATION_STABLE, // cant get new info but still got unknown
+    PROPAGATION_SOLVED // all cells are solved
+} PropagationStatus;
+
+typedef struct {
+    int tasks[LINE_TASK_COUNT];
+    int head;
+    int tail;
+    int count;
+
+    /*
+     * queued[task] 表示該工作目前是否已在佇列中，
+     * 避免同一條線重複加入。
+     */
+    bool queued[LINE_TASK_COUNT];
+} LineQueue; // circular queue
+
+static void InitLineQueue(LineQueue *queue) {
+
+    queue->head = 0;
+    queue->tail = 0;
+    queue->count = 0;
+
+    for (int i = 0; i < LINE_TASK_COUNT; i++) {
+        queue->queued[i] = false;
+    }
+}
+
+static bool IsLineQueueEmpty(const LineQueue *queue) {
+    return queue->count == 0;
+}
+
+static bool EnqueueLine(LineQueue *queue, int task)
+{
+    if (task < 0 || task >= LINE_TASK_COUNT) {
+        return false;
+    }
+
+    /*
+     * 已經在佇列中，不需要重複加入。
+     */
+    if (queue->queued[task]) {
+        return true;
+    }
+
+    /*
+     * 理論上不會滿，因為同一時間最多只有 50 個不同工作。
+     */
+    if (queue->count >= LINE_TASK_COUNT) {
+        return false;
+    }
+
+    queue->tasks[queue->tail] = task;
+    queue->tail = (queue->tail + 1) % LINE_TASK_COUNT;
+    queue->count++;
+
+    queue->queued[task] = true;
+
+    return true;
+}
+
+static bool DequeueLine(LineQueue *queue, int *task)
+{
+    if (queue->count == 0 || task == NULL) {
+        return false;
+    }
+
+    *task = queue->tasks[queue->head];
+    queue->head = (queue->head + 1) % LINE_TASK_COUNT;
+    queue->count--;
+
+    /*
+     * 已經取出，因此之後可以再次被加入。
+     */
+    queue->queued[*task] = false;
+
+    return true;
+}
+
+static bool IsPuzzleSolved(const Puzzle *puzzle) {
+
     for (int row = 0; row < BOARD_SIZE; row++) {
-
         for (int col = 0; col < BOARD_SIZE; col++) {
-            puzzle->board[row][col] = UNKNOWN;
+            if (puzzle->board[row][col] == UNKNOWN) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+PropagationStatus Propagate(Puzzle *puzzle) {
+
+    if (puzzle == NULL) {
+        return PROPAGATION_CONTRADICTION;
+    }
+
+    LineQueue queue;
+    InitLineQueue(&queue);
+
+    /*
+     * 初始時必須檢查全部 rows 與 columns。
+     */
+    for (int i = 0; i < BOARD_SIZE; i++) {
+        EnqueueLine(&queue, RowTask(i));
+        EnqueueLine(&queue, ColTask(i));
+    }
+
+    CellState line[BOARD_SIZE];
+
+    while (!IsLineQueueEmpty(&queue)) {
+        int task;
+
+        if (!DequeueLine(&queue, &task)) {
+            return PROPAGATION_CONTRADICTION;
         }
 
-    }
+        if (IsRowTask(task)) {
+            /*
+             * 處理 row。
+             */
+            int row = TaskIndex(task);
 
-    printf("puzzle created\n");
+            CopyRowToLine(puzzle, row, line);
 
-    return puzzle;
+            LineResult result = SolveLine(
+                line,
+                &puzzle->rowClues[row]);
 
-}
+            /*
+             * 這條 row 已經無合法完成方式。
+             */
+            if (!result.feasible) {
+                return PROPAGATION_CONTRADICTION;
+            }
 
-CellState GetCell(Puzzle *puzzle, int row, int col) {
-    return puzzle->board[row][col];
-}
+            for (int col = 0; col < BOARD_SIZE; col++) {
+                CellState oldState = puzzle->board[row][col];
+                CellState newState = result.cells[col];
 
-void SetBoard(
-    Puzzle *puzzle,
-    int row,
-    int col,
-    CellState state)
-{
-    puzzle->board[row][col] = state;
-}
-
-void CopyRowToLine(Puzzle *puzzle, int row, CellState line[BOARD_SIZE]) {
-
-    for (int col = 0; col < BOARD_SIZE; col++) {
-        line[col] = puzzle->board[row][col];
-    }
-
-}
-
-void CopyColToLine(Puzzle *puzzle, int col, CellState line[BOARD_SIZE]) {
-
-    for (int row = 0; row < BOARD_SIZE; row++) {
-        line[row] = puzzle->board[row][col];
-    }
-    
-}
-
-// read clues for current puzzle, former 25 = row clues, later 25 = col clues
-void ReadClues(int puzzleNum, Puzzle *puzzle) {
-
-    printf("reading clues for puzzle number: %d\n", puzzleNum);
-
-    char line[256];
-
-    // read a line
-    while (fgets(line, sizeof(line), input) != NULL) {
-
-        // puzzle number found
-        if (line[0] == '$') {
-
-            int num = 0;
-
-            if (sscanf(line + 1, "%d", &num) == 1) {
-
-                if (num == puzzleNum) {
-
-                    // store clues (first 25 lines are row clues, later 25 lines are column clues)
-                    for (int i = 0; i < BOARD_SIZE; i++) {
-
-                        // former 25 for row clues
-                        if (fgets(line, sizeof(line), input) == NULL) {
-                            break;
-                        }
-
-                        int clueCount = 0;
-
-                        char *token = strtok(line, "\t\n"); // split line into tokens
-
-                        while (token != NULL && clueCount < MAX_CLUES) {
-
-                            puzzle->rowClues[i].clue[clueCount] = atoi(token);
-                            clueCount++;
-                            token = strtok(NULL, "\t\n");
-
-                        }
-
-                        puzzle->rowClues[i].count = clueCount;
-
-                    }
-
-                    // later 25 for column clues
-                    for (int j = 0; j < BOARD_SIZE; j++) {
-
-                        if (fgets(line, sizeof(line), input) == NULL) {
-                            break;
-                        }
-
-                        int clueCount = 0;
-                        char *token = strtok(line, "\t\n"); // split line into tokens
-
-                        while (token != NULL && clueCount < MAX_CLUES) {
-
-                            puzzle->colClues[j].clue[clueCount] = atoi(token);
-                            clueCount++;
-                            token = strtok(NULL, "\t\n");
-
-                        }
-
-                        puzzle->colClues[j].count = clueCount;
-
-                    }
-
-                    printf("clues read successfully for puzzle number: %d\n", puzzleNum);
-                    
-                    break;
-
+                /*
+                 * SolveLine() 對這一格仍無法確定。
+                 */
+                if (newState == UNKNOWN) {
+                    continue;
                 }
 
-            }
+                /*
+                 * 找到新的確定狀態。
+                 */
+                if (oldState == UNKNOWN) {
+                    puzzle->board[row][col] = newState;
 
-        }
-
-    }
-
-}
-
-void PrintBoard(Puzzle *puzzle) {
-
-    for (int row = 0; row < BOARD_SIZE; row++) {
-
-        for (int col = 0; col < BOARD_SIZE; col++) {
-
-            CellState cell = GetCell(puzzle, row, col);
-
-            if (cell == EMPTY) {
-                printf("0");
-            } else if (cell == BLACK) {
-                printf("1");
-            } else {
-                printf("u");
-            }
-
-            if (col != BOARD_SIZE - 1) {
-                printf("\t");
+                    /*
+                     * row 的格子改變，對應 column 必須重新處理。
+                     */
+                    if (!EnqueueLine(&queue, ColTask(col))) {
+                        return PROPAGATION_CONTRADICTION;
+                    }
+                }
+                /*
+                 * 已知狀態與 SolveLine() 的結果不一致。
+                 */
+                else if (oldState != newState) {
+                    return PROPAGATION_CONTRADICTION;
+                }
             }
         }
+        else {
+            /*
+             * 處理 column。
+             */
+            int col = TaskIndex(task);
 
-        printf("\n");
-    }
+            CopyColToLine(puzzle, col, line);
 
-}
+            LineResult result = SolveLine(
+                line,
+                &puzzle->colClues[col]);
 
-void PrintLine(const CellState line[BOARD_SIZE]) {
+            /*
+             * 這條 column 已經無合法完成方式。
+             */
+            if (!result.feasible) {
+                return PROPAGATION_CONTRADICTION;
+            }
 
-    for (int i = 0; i < BOARD_SIZE; i++) {
+            for (int row = 0; row < BOARD_SIZE; row++) {
+                CellState oldState = puzzle->board[row][col];
+                CellState newState = result.cells[row];
 
-        CellState cell = line[i];
+                if (newState == UNKNOWN) {
+                    continue;
+                }
 
-        if (cell == EMPTY) {
-            printf("0");
-        } else if (cell == BLACK) {
-            printf("1");
-        } else {
-            printf("u");
+                if (oldState == UNKNOWN) {
+                    puzzle->board[row][col] = newState;
+
+                    /*
+                     * column 的格子改變，對應 row 必須重新處理。
+                     */
+                    if (!EnqueueLine(&queue, RowTask(row))) {
+                        return PROPAGATION_CONTRADICTION;
+                    }
+                }
+                else if (oldState != newState) {
+                    return PROPAGATION_CONTRADICTION;
+                }
+            }
         }
-        
     }
 
-    printf("\n");
+    /*
+     * 佇列已空，代表沒有任何線需要重新處理。
+     */
+    if (IsPuzzleSolved(puzzle)) {
+        return PROPAGATION_SOLVED;
+    }
 
+    return PROPAGATION_STABLE;
 }
 
-void ShowExeTime(clock_t start, clock_t end) {
-    double exeTime = (double)(end - start) / CLOCKS_PER_SEC;
-    printf("%6.3f s\n", exeTime);
-}
-
-void Propagate(int *G) {
-
-}
+// ------------------------- [[ testing ]] -------------------------
 
 static void FillLine(
     CellState line[BOARD_SIZE],
@@ -709,6 +962,111 @@ void PrintLineResult(const LineResult *result) {
     PrintLine(result->cells);
 }
 
+static void InitializeUnknownBoard(Puzzle *puzzle) {
+
+    memset(puzzle, 0, sizeof(*puzzle));
+
+    for (int row = 0; row < BOARD_SIZE; row++) {
+        for (int col = 0; col < BOARD_SIZE; col++) {
+            puzzle->board[row][col] = UNKNOWN;
+        }
+    }
+}
+
+static void TestPropagationSolved(void) {
+
+    Puzzle puzzle;
+    InitializeUnknownBoard(&puzzle);
+
+    /*
+     * row 0 = [25]
+     */
+    puzzle.rowClues[0].count = 1;
+    puzzle.rowClues[0].clue[0] = 25;
+
+    /*
+     * row 1～24 沒有提示。
+     * memset 後 count 已經是 0。
+     */
+
+    /*
+     * 每一條 column 都是 [1]。
+     */
+    for (int col = 0; col < BOARD_SIZE; col++) {
+        puzzle.colClues[col].count = 1;
+        puzzle.colClues[col].clue[0] = 1;
+    }
+
+    PropagationStatus status = Propagate(&puzzle);
+
+    printf("TestPropagationSolved: ");
+
+    if (status == PROPAGATION_SOLVED) {
+        printf("PASS\n");
+    }
+    else {
+        printf("FAIL, status = %d\n", status);
+    }
+
+    PrintBoard(&puzzle);
+}
+
+static void TestPropagationStable(void) {
+
+    Puzzle puzzle;
+    InitializeUnknownBoard(&puzzle);
+
+    for (int i = 0; i < BOARD_SIZE; i++) {
+        puzzle.rowClues[i].count = 1;
+        puzzle.rowClues[i].clue[0] = 1;
+
+        puzzle.colClues[i].count = 1;
+        puzzle.colClues[i].clue[0] = 1;
+    }
+
+    PropagationStatus status = Propagate(&puzzle);
+
+    printf("TestPropagationStable: ");
+
+    if (status == PROPAGATION_STABLE) {
+        printf("PASS\n");
+    }
+    else {
+        printf("FAIL, status = %d\n", status);
+    }
+
+    PrintBoard(&puzzle);
+}
+
+static void TestPropagationContradiction(void) {
+    Puzzle puzzle;
+    InitializeUnknownBoard(&puzzle);
+
+    /*
+     * 所有 clue count 都是 0。
+     */
+    puzzle.board[0][0] = BLACK;
+
+    PropagationStatus status = Propagate(&puzzle);
+
+    printf("TestPropagationContradiction: ");
+
+    if (status == PROPAGATION_CONTRADICTION) {
+        printf("PASS\n");
+    }
+    else {
+        printf("FAIL, status = %d\n", status);
+    }
+}
+
+static void TestPropagation(void) {
+    TestPropagationSolved();
+    TestPropagationStable();
+    TestPropagationContradiction();
+}
+
+// ------------------------- [[ main function ]] -------------------------
+
 int main(void) {
 
     input = fopen("nonogram_input.txt", "r");
@@ -727,7 +1085,6 @@ int main(void) {
         fclose(input);
         return EXIT_FAILURE;
     }
-    CellState line[BOARD_SIZE];
 
     // TestIsLineFixable();
 
@@ -738,13 +1095,34 @@ int main(void) {
     // printf("row 0 is %s\n",
     //     fixable ? "fixable" : "not fixable");
 
-    TestSolveLine();
+    // TestSolveLine();
+    // TestPropagation();
+
+    ReadClues(1, puzzle);
+
+    PropagationStatus status = Propagate(puzzle);
+
+    switch (status) {
+        case PROPAGATION_SOLVED:
+            printf("Puzzle solved by propagation.\n");
+            break;
+
+        case PROPAGATION_STABLE:
+            printf("Propagation reached a fixed point.\n");
+            printf("Some cells are still unknown.\n");
+            break;
+
+        case PROPAGATION_CONTRADICTION:
+            printf("Contradiction detected.\n");
+            break;
+    }
 
     clock_t end = clock();
-
-    ShowExeTime(start, end);
-
     
+    PrintBoard(puzzle);
+    ShowExeTime(start, end);
+    
+    free(puzzle);
     fclose(input);
     return EXIT_SUCCESS;
 
