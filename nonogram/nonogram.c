@@ -64,7 +64,7 @@ void SetBoard(
     puzzle->board[row][col] = state;
 }
 
-void CopyRowToLine(Puzzle *puzzle, int row, CellState line[BOARD_SIZE]) {
+void CopyRowToLine(const Puzzle *puzzle, int row, CellState line[BOARD_SIZE]) {
 
     for (int col = 0; col < BOARD_SIZE; col++) {
         line[col] = puzzle->board[row][col];
@@ -72,7 +72,7 @@ void CopyRowToLine(Puzzle *puzzle, int row, CellState line[BOARD_SIZE]) {
 
 }
 
-void CopyColToLine(Puzzle *puzzle, int col, CellState line[BOARD_SIZE]) {
+void CopyColToLine(const Puzzle *puzzle, int col, CellState line[BOARD_SIZE]) {
 
     for (int row = 0; row < BOARD_SIZE; row++) {
         line[row] = puzzle->board[row][col];
@@ -210,6 +210,130 @@ void ShowExeTime(clock_t start, clock_t end) {
     printf("%6.3f s\n", exeTime);
 }
 
+bool ValidateSolvedLine(
+    const CellState line[BOARD_SIZE],
+    const Clue *clue)
+{
+    if (line == NULL || clue == NULL) {
+        return false;
+    }
+
+    int clueIndex = 0;
+    int runLength = 0;
+
+    /*
+     * i == BOARD_SIZE 時視為額外的 EMPTY，
+     * 用來結束尾端黑段。
+     */
+    for (int i = 0; i <= BOARD_SIZE; i++) {
+        CellState state =
+            i < BOARD_SIZE ? line[i] : EMPTY;
+
+        if (state != BLACK && state != EMPTY) {
+            return false;
+        }
+
+        if (state == BLACK) {
+            runLength++;
+        }
+        else if (runLength > 0) {
+            if (clueIndex >= clue->count) {
+                return false;
+            }
+
+            if (clue->clue[clueIndex] != runLength) {
+                return false;
+            }
+
+            clueIndex++;
+            runLength = 0;
+        }
+    }
+
+    return clueIndex == clue->count;
+}
+
+bool ValidateSolvedPuzzle(const Puzzle *puzzle) {
+    
+    if (puzzle == NULL) {
+        return false;
+    }
+
+    CellState line[BOARD_SIZE];
+
+    for (int row = 0; row < BOARD_SIZE; row++) {
+        CopyRowToLine(
+            puzzle,
+            row,
+            line);
+
+        if (!ValidateSolvedLine(
+                line,
+                &puzzle->rowClues[row])) {
+            return false;
+        }
+    }
+
+    for (int col = 0; col < BOARD_SIZE; col++) {
+        CopyColToLine(
+            puzzle,
+            col,
+            line);
+
+        if (!ValidateSolvedLine(
+                line,
+                &puzzle->colClues[col])) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool WritePuzzleAnswer(
+    const char *fileName,
+    const Puzzle *puzzle,
+    int puzzleNumber)
+{
+    FILE *out = fopen(fileName, "w");
+
+    if (out == NULL) {
+        return false;
+    }
+
+    fprintf(out, "$%d\n", puzzleNumber);
+
+    for (int row = 0; row < BOARD_SIZE; row++) {
+        for (int col = 0; col < BOARD_SIZE; col++) {
+            CellState state =
+                puzzle->board[row][col];
+
+            if (state == EMPTY) {
+                fputc('0', out);
+            }
+            else if (state == BLACK) {
+                fputc('1', out);
+            }
+            else {
+                fputc('?', out);
+            }
+
+            if (col + 1 < BOARD_SIZE) {
+                fputc('\t', out);
+            }
+        }
+
+        fputc('\n', out);
+    }
+
+    bool succeeded = !ferror(out);
+
+    if (fclose(out) != 0) {
+        succeeded = false;
+    }
+
+    return succeeded;
+}
 
 // ------------------------- [[ line solving ]] -------------------------
 
@@ -739,7 +863,7 @@ PropagationStatus Propagate(Puzzle *puzzle) {
      * 佇列已空，代表沒有任何線需要重新處理。
      */
     if (IsPuzzleSolved(puzzle)) {
-        return PROPAGATION_SOLVED;
+        return ValidateSolvedPuzzle(puzzle) ? PROPAGATION_SOLVED : PROPAGATION_CONTRADICTION;
     }
 
     return PROPAGATION_STABLE;
@@ -1696,7 +1820,9 @@ int main(void) {
     // TestFullyProbe();
     // TestBacktracking();
 
-    ReadClues(1, puzzle);
+    int puzzleNum = 3;
+
+    ReadClues(puzzleNum, puzzle);
 
     PropagationStatus status = Propagate(puzzle);
 
@@ -1735,6 +1861,16 @@ int main(void) {
     BacktrackingStats stats;
     status = SolveWithBacktracking(puzzle, &stats);
 
+    if (status == BACKTRACK_SOLVED) {
+        if (!ValidateSolvedPuzzle(puzzle)) {
+            fprintf(
+                stderr,
+                "internal error: invalid solved puzzle\n");
+
+            status = BACKTRACK_ERROR;
+        }
+    }
+
     switch (status) {
         case BACKTRACK_SOLVED:
             printf("Puzzle solved.\n");
@@ -1752,8 +1888,9 @@ int main(void) {
 
     clock_t end = clock();
 
-    PrintBoard(puzzle);
+    // PrintBoard(puzzle);
     ShowExeTime(start, end);
+    WritePuzzleAnswer("nonogram_output.txt", puzzle, puzzleNum);
     
     free(puzzle);
     fclose(input);
