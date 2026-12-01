@@ -401,7 +401,7 @@ static bool FixDP(
     int j,
     int memo[BOARD_SIZE + 1][MAX_CLUES + 1])
 {
-    // performanceStats.fixDPCalls++;
+    performanceStats.fixDPCalls++;
 
     if (memo[i][j] != MEMO_UNVISITED) {
         return memo[i][j] == MEMO_TRUE;
@@ -488,7 +488,7 @@ bool IsLineFixable(
     const CellState line[BOARD_SIZE],
     const Clue *clue)
 {
-    // performanceStats.isLineFixableCalls++;
+    performanceStats.isLineFixableCalls++;
 
     if (line == NULL || clue == NULL) {
         return false;
@@ -540,7 +540,7 @@ LineResult SolveLine(
     const CellState line[BOARD_SIZE],
     const Clue *clue)
 {
-    // performanceStats.solveLineCalls++;
+    performanceStats.solveLineCalls++;
 
     LineResult result;
 
@@ -755,31 +755,20 @@ static bool IsPuzzleSolved(const Puzzle *puzzle) {
     return true;
 }
 
-PropagationStatus Propagate(Puzzle *puzzle) {
-
-    // performanceStats.propagateCalls++;
-
-    if (puzzle == NULL) {
+static PropagationStatus PropagateQueue(
+    Puzzle *puzzle,
+    LineQueue *queue)
+{
+    if (puzzle == NULL || queue == NULL) {
         return PROPAGATION_CONTRADICTION;
-    }
-
-    LineQueue queue;
-    InitLineQueue(&queue);
-
-    /*
-     * 初始時必須檢查全部 rows 與 columns。
-     */
-    for (int i = 0; i < BOARD_SIZE; i++) {
-        EnqueueLine(&queue, RowTask(i));
-        EnqueueLine(&queue, ColTask(i));
     }
 
     CellState line[BOARD_SIZE];
 
-    while (!IsLineQueueEmpty(&queue)) {
+    while (!IsLineQueueEmpty(queue)) {
         int task;
 
-        if (!DequeueLine(&queue, &task)) {
+        if (!DequeueLine(queue, &task)) {
             return PROPAGATION_CONTRADICTION;
         }
 
@@ -795,39 +784,41 @@ PropagationStatus Propagate(Puzzle *puzzle) {
                 line,
                 &puzzle->rowClues[row]);
 
-            /*
-             * 這條 row 已經無合法完成方式。
-             */
             if (!result.feasible) {
                 return PROPAGATION_CONTRADICTION;
             }
 
             for (int col = 0; col < BOARD_SIZE; col++) {
-                CellState oldState = puzzle->board[row][col];
-                CellState newState = result.cells[col];
+                CellState oldState =
+                    puzzle->board[row][col];
+
+                CellState newState =
+                    result.cells[col];
 
                 /*
-                 * SolveLine() 對這一格仍無法確定。
+                 * SolveLine 尚無法確定這一格。
                  */
                 if (newState == UNKNOWN) {
                     continue;
                 }
 
                 /*
-                 * 找到新的確定狀態。
+                 * 發現新資訊。
                  */
                 if (oldState == UNKNOWN) {
                     puzzle->board[row][col] = newState;
 
                     /*
-                     * row 的格子改變，對應 column 必須重新處理。
+                     * row 改變一格，只會直接影響對應 column。
                      */
-                    if (!EnqueueLine(&queue, ColTask(col))) {
+                    if (!EnqueueLine(
+                            queue,
+                            ColTask(col))) {
                         return PROPAGATION_CONTRADICTION;
                     }
                 }
                 /*
-                 * 已知狀態與 SolveLine() 的結果不一致。
+                 * 已知格和 SolveLine 推導結果衝突。
                  */
                 else if (oldState != newState) {
                     return PROPAGATION_CONTRADICTION;
@@ -846,16 +837,16 @@ PropagationStatus Propagate(Puzzle *puzzle) {
                 line,
                 &puzzle->colClues[col]);
 
-            /*
-             * 這條 column 已經無合法完成方式。
-             */
             if (!result.feasible) {
                 return PROPAGATION_CONTRADICTION;
             }
 
             for (int row = 0; row < BOARD_SIZE; row++) {
-                CellState oldState = puzzle->board[row][col];
-                CellState newState = result.cells[row];
+                CellState oldState =
+                    puzzle->board[row][col];
+
+                CellState newState =
+                    result.cells[row];
 
                 if (newState == UNKNOWN) {
                     continue;
@@ -865,9 +856,11 @@ PropagationStatus Propagate(Puzzle *puzzle) {
                     puzzle->board[row][col] = newState;
 
                     /*
-                     * column 的格子改變，對應 row 必須重新處理。
+                     * column 改變一格，只會直接影響對應 row。
                      */
-                    if (!EnqueueLine(&queue, RowTask(row))) {
+                    if (!EnqueueLine(
+                            queue,
+                            RowTask(row))) {
                         return PROPAGATION_CONTRADICTION;
                     }
                 }
@@ -879,14 +872,111 @@ PropagationStatus Propagate(Puzzle *puzzle) {
     }
 
     /*
-     * 佇列已空，代表沒有任何線需要重新處理。
+     * 佇列為空，代表由這批初始工作引發的傳播
+     * 已經全部完成。
      */
     if (IsPuzzleSolved(puzzle)) {
-        // return ValidateSolvedPuzzle(puzzle) ? PROPAGATION_SOLVED : PROPAGATION_CONTRADICTION;
         return PROPAGATION_SOLVED;
     }
 
     return PROPAGATION_STABLE;
+}
+
+// all lines
+PropagationStatus Propagate(Puzzle *puzzle) {
+
+    performanceStats.propagateCalls++;
+
+    if (puzzle == NULL) {
+        return PROPAGATION_CONTRADICTION;
+    }
+
+    LineQueue queue;
+    InitLineQueue(&queue);
+
+    /*
+     * 完整傳播：全部 25 rows 與 25 columns。
+     */
+    for (int i = 0; i < BOARD_SIZE; i++) {
+        if (!EnqueueLine(&queue, RowTask(i))) {
+            return PROPAGATION_CONTRADICTION;
+        }
+
+        if (!EnqueueLine(&queue, ColTask(i))) {
+            return PROPAGATION_CONTRADICTION;
+        }
+    }
+
+    return PropagateQueue(puzzle, &queue);
+}
+
+// update one cell
+PropagationStatus PropagateFromCell(
+    Puzzle *puzzle,
+    int row,
+    int col)
+{
+    if (puzzle == NULL) {
+        return PROPAGATION_CONTRADICTION;
+    }
+
+    if (row < 0 || row >= BOARD_SIZE ||
+        col < 0 || col >= BOARD_SIZE) {
+        return PROPAGATION_CONTRADICTION;
+    }
+
+    LineQueue queue;
+    InitLineQueue(&queue);
+
+    /*
+     * 修改 board[row][col] 後，
+     * 直接受影響的只有所在 row 與 column。
+     */
+    if (!EnqueueLine(&queue, RowTask(row))) {
+        return PROPAGATION_CONTRADICTION;
+    }
+
+    if (!EnqueueLine(&queue, ColTask(col))) {
+        return PROPAGATION_CONTRADICTION;
+    }
+
+    return PropagateQueue(puzzle, &queue);
+}
+
+// update multiple cells
+PropagationStatus PropagateFromChangedLines(
+    Puzzle *puzzle,
+    const bool changedRows[BOARD_SIZE],
+    const bool changedCols[BOARD_SIZE])
+{
+    if (puzzle == NULL) {
+        return PROPAGATION_CONTRADICTION;
+    }
+
+    LineQueue queue;
+    InitLineQueue(&queue);
+
+    for (int row = 0; row < BOARD_SIZE; row++) {
+        if (changedRows[row]) {
+            if (!EnqueueLine(
+                    &queue,
+                    RowTask(row))) {
+                return PROPAGATION_CONTRADICTION;
+            }
+        }
+    }
+
+    for (int col = 0; col < BOARD_SIZE; col++) {
+        if (changedCols[col]) {
+            if (!EnqueueLine(
+                    &queue,
+                    ColTask(col))) {
+                return PROPAGATION_CONTRADICTION;
+            }
+        }
+    }
+
+    return PropagateQueue(puzzle, &queue);
 }
 
 // ------------------------- [[ fully probing ]] -------------------------
@@ -903,7 +993,7 @@ static ProbeStatus ProbeCell(
     int probeRow,
     int probeCol)
 {
-    // performanceStats.probeCellCalls++;
+    performanceStats.probeCellCalls++;
 
     if (puzzle == NULL) {
         return PROBE_CONTRADICTION;
@@ -932,10 +1022,16 @@ static ProbeStatus ProbeCell(
     emptyBranch.board[probeRow][probeCol] = EMPTY;
 
     PropagationStatus blackStatus =
-        Propagate(&blackBranch);
+        PropagateFromCell(
+            &blackBranch,
+            probeRow,
+            probeCol);
 
     PropagationStatus emptyStatus =
-        Propagate(&emptyBranch);
+        PropagateFromCell(
+            &emptyBranch,
+            probeRow,
+            probeCol);
 
     bool blackContradiction =
         blackStatus == PROPAGATION_CONTRADICTION;
@@ -991,6 +1087,9 @@ static ProbeStatus ProbeCell(
      */
     bool changed = false;
 
+    bool changedRows[BOARD_SIZE] = {false};
+    bool changedCols[BOARD_SIZE] = {false};
+
     for (int row = 0; row < BOARD_SIZE; row++) {
         for (int col = 0; col < BOARD_SIZE; col++) {
             CellState blackState =
@@ -1004,24 +1103,23 @@ static ProbeStatus ProbeCell(
                 puzzle->board[row][col] == UNKNOWN) {
 
                 puzzle->board[row][col] = blackState;
+
+                changedRows[row] = true;
+                changedCols[col] = true;
                 changed = true;
             }
         }
     }
 
-    /*
-     * 兩個分支沒有共同的新資訊。
-     */
     if (!changed) {
         return PROBE_NO_CHANGE;
     }
 
-    /*
-     * 將共同資訊寫回後，再對原棋盤執行傳播。
-     *
-     * 共同資訊可能讓其他 rows/columns 產生更多資訊。
-     */
-    PropagationStatus status = Propagate(puzzle);
+    PropagationStatus status =
+        PropagateFromChangedLines(
+            puzzle,
+            changedRows,
+            changedCols);
 
     if (status == PROPAGATION_CONTRADICTION) {
         return PROBE_CONTRADICTION;
@@ -1036,7 +1134,7 @@ static ProbeStatus ProbeCell(
 
 PropagationStatus FullyProbe(Puzzle *puzzle)
 {
-    // performanceStats.fullyProbeCalls++;
+    performanceStats.fullyProbeCalls++;
 
     if (puzzle == NULL) {
         return PROPAGATION_CONTRADICTION;
@@ -1809,6 +1907,114 @@ static void TestBacktracking(void)
     TestBacktrackingAlreadySolvable();
 }
 
+static bool SameBoard(
+    const Puzzle *a,
+    const Puzzle *b)
+{
+    if (a == NULL || b == NULL) {
+        return false;
+    }
+
+    for (int row = 0; row < BOARD_SIZE; row++) {
+        for (int col = 0; col < BOARD_SIZE; col++) {
+            if (a->board[row][col] !=
+                b->board[row][col]) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+static void TestLocalPropagation(
+    const Puzzle *stablePuzzle)
+{
+    if (stablePuzzle == NULL) {
+        printf("TestLocalPropagation: invalid input\n");
+        return;
+    }
+
+    int testRow = -1;
+    int testCol = -1;
+
+    /*
+     * 找一個 UNKNOWN 格子。
+     */
+    for (int row = 0; row < BOARD_SIZE; row++) {
+        for (int col = 0; col < BOARD_SIZE; col++) {
+            if (stablePuzzle->board[row][col] == UNKNOWN) {
+                testRow = row;
+                testCol = col;
+                break;
+            }
+        }
+
+        if (testRow >= 0) {
+            break;
+        }
+    }
+
+    if (testRow < 0) {
+        printf(
+            "TestLocalPropagation: "
+            "board is already solved\n");
+
+        return;
+    }
+
+    Puzzle full = *stablePuzzle;
+    Puzzle local = *stablePuzzle;
+
+    full.board[testRow][testCol] = BLACK;
+    local.board[testRow][testCol] = BLACK;
+
+    PropagationStatus fullStatus =
+        Propagate(&full);
+
+    PropagationStatus localStatus =
+        PropagateFromCell(
+            &local,
+            testRow,
+            testCol);
+
+    bool passed =
+        fullStatus == localStatus &&
+        SameBoard(&full, &local);
+
+    printf(
+        "TestLocalPropagation BLACK (%d, %d): %s\n",
+        testRow,
+        testCol,
+        passed ? "PASS" : "FAIL");
+
+    /*
+     * 再測試 EMPTY 分支。
+     */
+    full = *stablePuzzle;
+    local = *stablePuzzle;
+
+    full.board[testRow][testCol] = EMPTY;
+    local.board[testRow][testCol] = EMPTY;
+
+    fullStatus = Propagate(&full);
+
+    localStatus = PropagateFromCell(
+        &local,
+        testRow,
+        testCol);
+
+    passed =
+        fullStatus == localStatus &&
+        SameBoard(&full, &local);
+
+    printf(
+        "TestLocalPropagation EMPTY (%d, %d): %s\n",
+        testRow,
+        testCol,
+        passed ? "PASS" : "FAIL");
+}
+
 // ------------------------- [[ main function ]] -------------------------
 
 int main(void) {
@@ -1865,11 +2071,21 @@ int main(void) {
         // TestFullyProbe();
         // TestBacktracking();
 
+        ReadClues(puzzleNum, puzzle);
+
+        // Puzzle testPuzzle = *puzzle;
+
+        // PropagationStatus initialStatus =
+        //     Propagate(&testPuzzle);
+
+        // if (initialStatus == PROPAGATION_STABLE) {
+        //     TestLocalPropagation(&testPuzzle);
+        // }
+
         // int puzzleNum = 3;
 
-        // memset(&performanceStats, 0, sizeof(performanceStats));
+        memset(&performanceStats, 0, sizeof(performanceStats));
 
-        ReadClues(puzzleNum, puzzle);
 
         BacktrackingStats stats;
         BacktrackingStatus status = SolveWithBacktracking(puzzle, &stats);
@@ -1914,16 +2130,15 @@ int main(void) {
             puzzleSeconds,
             cumulativeSeconds);
         
-        // printf(
-        //     "FixDP=%llu, IsLineFixable=%llu, SolveLine=%llu, "
-        //     "Propagate=%llu, Probe=%llu, FullyProbe=%llu\n",
-        //     performanceStats.fixDPCalls,
-        //     performanceStats.isLineFixableCalls,
-        //     performanceStats.solveLineCalls,
-        //     performanceStats.propagateCalls,
-        //     performanceStats.probeCellCalls,
-        //     performanceStats.fullyProbeCalls);
-
+        printf(
+            "FixDP=%llu, IsLineFixable=%llu, SolveLine=%llu, "
+            "Propagate=%llu, Probe=%llu, FullyProbe=%llu\n",
+            performanceStats.fixDPCalls,
+            performanceStats.isLineFixableCalls,
+            performanceStats.solveLineCalls,
+            performanceStats.propagateCalls,
+            performanceStats.probeCellCalls,
+            performanceStats.fullyProbeCalls);
     
         free(puzzle);
 
