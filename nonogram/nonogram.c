@@ -6,7 +6,6 @@
 #include <string.h>
 #include <time.h>
 #include <stdint.h>
-#include <limits.h>
 
 // ------------------------- [[ defining and init ]] -------------------------
 
@@ -48,7 +47,18 @@ typedef uint32_t LinePattern;
 
 #define FULL_LINE_MASK \
     ((UINT32_C(1) << BOARD_SIZE) - UINT32_C(1))
-    
+
+#define PATTERN_CACHE_BUCKETS 4096
+
+/*
+ * 限制永久快取最多使用 256 MB。
+ *
+ * 超過後，新建立的 PatternSet 仍可供當次 SolveLine 使用，
+ * 但不會永久留在 cache 中。
+ */
+#define PATTERN_CACHE_MAX_BYTES \
+    ((size_t)256 * 1024 * 1024)
+
 typedef struct {
     const Clue *clue;
 
@@ -91,7 +101,8 @@ static bool BuildKnownMasks(
     *knownEmpty = 0;
 
     for (int i = 0; i < BOARD_SIZE; i++) {
-        LinePattern bit = UINT32_C(1) << i;
+        LinePattern bit =
+            UINT32_C(1) << i;
 
         if (line[i] == BLACK) {
             *knownBlack |= bit;
@@ -100,9 +111,6 @@ static bool BuildKnownMasks(
             *knownEmpty |= bit;
         }
         else if (line[i] != UNKNOWN) {
-            /*
-             * 非法 CellState。
-             */
             return false;
         }
     }
@@ -247,6 +255,502 @@ static void EnumerateLinePatterns(
             nextMinimumStart,
             newPattern);
     }
+}
+
+typedef struct PatternSet {
+    int clueCount;
+    int clues[MAX_CLUES];
+
+    LinePattern *patterns;
+    size_t patternCount;
+    size_t patternCapacity;
+
+    /*
+     * hash bucket 中的下一個節點。
+     */
+    struct PatternSet *next;
+} PatternSet;
+
+typedef struct {
+    PatternSet *buckets[PATTERN_CACHE_BUCKETS];
+
+    size_t entryCount;
+    size_t patternCount;
+    size_t memoryBytes;
+
+    unsigned long long hits;
+    unsigned long long misses;
+    unsigned long long uncachedBuilds;
+} PatternCache;
+
+typedef struct {
+    PatternSet *set;
+    const Clue *clue;
+
+    int suffixRequired[MAX_CLUES + 1];
+
+    bool failed;
+} PatternBuilder;
+
+typedef struct {
+    PatternSet *set;
+
+    /*
+     * true 表示這不是 cache 所擁有的，
+     * 使用完後要自行釋放。
+     */
+    bool temporary;
+} PatternHandle;
+
+static PatternCache patternCache;
+
+static uint64_t HashClue(const Clue *clue)
+{
+    /*
+     * FNV-1a 類型的簡單 hash。
+     */
+    uint64_t hash = UINT64_C(1469598103934665603);
+
+    hash ^= (uint64_t)clue->count;
+    hash *= UINT64_C(1099511628211);
+
+    for (int i = 0; i < clue->count; i++) {
+        hash ^= (uint64_t)clue->clue[i];
+        hash *= UINT64_C(1099511628211);
+    }
+
+    return hash;
+}
+
+static bool SameClue(
+    const PatternSet *set,
+    const Clue *clue)
+{
+    if (set == NULL || clue == NULL) {
+        return false;
+    }
+
+    if (set->clueCount != clue->count) {
+        return false;
+    }
+
+    for (int i = 0; i < clue->count; i++) {
+        if (set->clues[i] != clue->clue[i]) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static PatternSet *FindPatternSet(
+    const Clue *clue)
+{
+    if (clue == NULL) {
+        return NULL;
+    }
+
+    size_t bucket =
+        (size_t)(HashClue(clue) %
+                 PATTERN_CACHE_BUCKETS);
+
+    PatternSet *current =
+        patternCache.buckets[bucket];
+
+    while (current != NULL) {
+        if (SameClue(current, clue)) {
+            return current;
+        }
+
+        current = current->next;
+    }
+
+    return NULL;
+}
+
+static bool AppendPattern(
+    PatternSet *set,
+    LinePattern pattern)
+{
+    if (set == NULL) {
+        return false;
+    }
+
+    if (set->patternCount ==
+        set->patternCapacity) {
+
+        size_t newCapacity;
+
+        if (set->patternCapacity == 0) {
+            newCapacity = 64;
+        }
+        else {
+            newCapacity =
+                set->patternCapacity * 2;
+        }
+
+        /*
+         * 防止 size_t 乘法溢位。
+         */
+        if (newCapacity >
+            SIZE_MAX / sizeof(*set->patterns)) {
+            return false;
+        }
+
+        LinePattern *newPatterns =
+            realloc(
+                set->patterns,
+                newCapacity *
+                    sizeof(*set->patterns));
+
+        if (newPatterns == NULL) {
+            return false;
+        }
+
+        set->patterns = newPatterns;
+        set->patternCapacity = newCapacity;
+    }
+
+    set->patterns[set->patternCount++] =
+        pattern;
+
+    return true;
+}
+
+static bool BuildPatternSuffixRequired(
+    PatternBuilder *builder)
+{
+    if (builder == NULL ||
+        builder->clue == NULL) {
+        return false;
+    }
+
+    int count = builder->clue->count;
+
+    if (count < 0 || count > MAX_CLUES) {
+        return false;
+    }
+
+    builder->suffixRequired[count] = 0;
+
+    for (int i = count - 1; i >= 0; i--) {
+        int length =
+            builder->clue->clue[i];
+
+        if (length <= 0 ||
+            length > BOARD_SIZE) {
+            return false;
+        }
+
+        builder->suffixRequired[i] =
+            length +
+            builder->suffixRequired[i + 1];
+
+        /*
+         * 與下一個黑段之間需要至少一格 EMPTY。
+         */
+        if (i + 1 < count) {
+            builder->suffixRequired[i]++;
+        }
+    }
+
+    return count == 0 ||
+           builder->suffixRequired[0] <=
+               BOARD_SIZE;
+}
+
+static void GeneratePatternsRecursive(
+    PatternBuilder *builder,
+    int clueIndex,
+    int minimumStart,
+    LinePattern pattern)
+{
+    if (builder == NULL || builder->failed) {
+        return;
+    }
+
+    int clueCount = builder->clue->count;
+
+    /*
+     * 所有黑段都放完，得到一個完整 pattern。
+     */
+    if (clueIndex == clueCount) {
+        if (!AppendPattern(
+                builder->set,
+                pattern)) {
+            builder->failed = true;
+        }
+
+        return;
+    }
+
+    int blockLength =
+        builder->clue->clue[clueIndex];
+
+    /*
+     * 要為目前和後續黑段保留足夠空間。
+     */
+    int maximumStart =
+        BOARD_SIZE -
+        builder->suffixRequired[clueIndex];
+
+    for (int start = minimumStart;
+         start <= maximumStart;
+         start++) {
+
+        LinePattern blockMask =
+            MakeBlockMask(
+                start,
+                blockLength);
+
+        LinePattern newPattern =
+            pattern | blockMask;
+
+        /*
+         * 下一段至少位於目前黑段結束後一格。
+         */
+        int nextMinimumStart =
+            start + blockLength + 1;
+
+        GeneratePatternsRecursive(
+            builder,
+            clueIndex + 1,
+            nextMinimumStart,
+            newPattern);
+
+        if (builder->failed) {
+            return;
+        }
+    }
+}
+
+static PatternSet *CreatePatternSet(
+    const Clue *clue)
+{
+    if (clue == NULL) {
+        return NULL;
+    }
+
+    if (clue->count < 0 ||
+        clue->count > MAX_CLUES) {
+        return NULL;
+    }
+
+    PatternSet *set =
+        calloc(1, sizeof(*set));
+
+    if (set == NULL) {
+        return NULL;
+    }
+
+    set->clueCount = clue->count;
+
+    for (int i = 0; i < clue->count; i++) {
+        set->clues[i] = clue->clue[i];
+    }
+
+    PatternBuilder builder;
+
+    memset(&builder, 0, sizeof(builder));
+
+    builder.set = set;
+    builder.clue = clue;
+    builder.failed = false;
+
+    if (!BuildPatternSuffixRequired(
+            &builder)) {
+        free(set);
+        return NULL;
+    }
+
+    GeneratePatternsRecursive(
+        &builder,
+        0,
+        0,
+        0);
+
+    if (builder.failed) {
+        free(set->patterns);
+        free(set);
+        return NULL;
+    }
+
+    /*
+     * 合法 clue 至少應產生一個 pattern。
+     *
+     * clue count == 0 時，會產生 pattern 0。
+     */
+    if (set->patternCount == 0) {
+        free(set->patterns);
+        free(set);
+        return NULL;
+    }
+
+    /*
+     * 將多餘 capacity 縮小。
+     * 失敗不影響正確性，因此不把它視為錯誤。
+     */
+    if (set->patternCapacity >
+        set->patternCount) {
+
+        LinePattern *smaller =
+            realloc(
+                set->patterns,
+                set->patternCount *
+                    sizeof(*set->patterns));
+
+        if (smaller != NULL) {
+            set->patterns = smaller;
+            set->patternCapacity =
+                set->patternCount;
+        }
+    }
+
+    return set;
+}
+
+static void InsertPatternSet(
+    PatternSet *set)
+{
+    if (set == NULL) {
+        return;
+    }
+
+    Clue clue;
+
+    memset(&clue, 0, sizeof(clue));
+
+    clue.count = set->clueCount;
+
+    for (int i = 0; i < set->clueCount; i++) {
+        clue.clue[i] = set->clues[i];
+    }
+
+    size_t bucket =
+        (size_t)(HashClue(&clue) %
+                 PATTERN_CACHE_BUCKETS);
+
+    set->next = patternCache.buckets[bucket];
+    patternCache.buckets[bucket] = set;
+
+    patternCache.entryCount++;
+    patternCache.patternCount +=
+        set->patternCount;
+
+    patternCache.memoryBytes +=
+        sizeof(*set) +
+        set->patternCapacity *
+            sizeof(*set->patterns);
+}
+
+static bool AcquirePatternSet(
+    const Clue *clue,
+    PatternHandle *handle)
+{
+    if (clue == NULL || handle == NULL) {
+        return false;
+    }
+
+    handle->set = NULL;
+    handle->temporary = false;
+
+    PatternSet *cached =
+        FindPatternSet(clue);
+
+    if (cached != NULL) {
+        patternCache.hits++;
+
+        handle->set = cached;
+        handle->temporary = false;
+
+        return true;
+    }
+
+    patternCache.misses++;
+
+    PatternSet *created =
+        CreatePatternSet(clue);
+
+    if (created == NULL) {
+        return false;
+    }
+
+    size_t requiredBytes =
+        sizeof(*created) +
+        created->patternCapacity *
+            sizeof(*created->patterns);
+
+    /*
+     * 快取空間仍足夠，永久保存。
+     */
+    if (requiredBytes <=
+            PATTERN_CACHE_MAX_BYTES -
+                patternCache.memoryBytes) {
+
+        InsertPatternSet(created);
+
+        handle->set = created;
+        handle->temporary = false;
+    }
+    else {
+        /*
+         * 快取已達上限。
+         * 這組 patterns 仍可供目前 SolveLine 使用，
+         * 但使用完要釋放。
+         */
+        patternCache.uncachedBuilds++;
+
+        handle->set = created;
+        handle->temporary = true;
+    }
+
+    return true;
+}
+
+static void ReleasePatternSet(
+    PatternHandle *handle)
+{
+    if (handle == NULL) {
+        return;
+    }
+
+    if (handle->temporary &&
+        handle->set != NULL) {
+
+        free(handle->set->patterns);
+        free(handle->set);
+    }
+
+    handle->set = NULL;
+    handle->temporary = false;
+}
+
+static void DestroyPatternCache(void)
+{
+    for (size_t bucket = 0;
+         bucket < PATTERN_CACHE_BUCKETS;
+         bucket++) {
+
+        PatternSet *current =
+            patternCache.buckets[bucket];
+
+        while (current != NULL) {
+            PatternSet *next =
+                current->next;
+
+            free(current->patterns);
+            free(current);
+
+            current = next;
+        }
+
+        patternCache.buckets[bucket] = NULL;
+    }
+
+    memset(
+        &patternCache,
+        0,
+        sizeof(patternCache));
 }
 
 FILE *input;
@@ -947,12 +1451,136 @@ static bool SameLineResult(
     return true;
 }
 
-static LineResult SolveLine(
+LineResult SolveLine(
     const CellState line[BOARD_SIZE],
     const Clue *clue)
 {
-    return SolveLinePattern(line, clue);;
+    LineResult result;
+
+    result.feasible = false;
+
+    for (int i = 0; i < BOARD_SIZE; i++) {
+        result.cells[i] = UNKNOWN;
+    }
+
+    if (line == NULL || clue == NULL) {
+        return result;
+    }
+
+    LinePattern knownBlack;
+    LinePattern knownEmpty;
+
+    if (!BuildKnownMasks(
+            line,
+            &knownBlack,
+            &knownEmpty)) {
+        return result;
+    }
+
+    PatternHandle handle;
+
+    if (!AcquirePatternSet(
+            clue,
+            &handle)) {
+
+        /*
+         * 現有 LineResult 無法區分：
+         *   1. line 不可行
+         *   2. pattern 配置失敗
+         *
+         * 實務上可先終止程式，避免把記憶體錯誤
+         * 誤判成 Nonogram 矛盾。
+         */
+        fprintf(
+            stderr,
+            "Failed to acquire pattern set\n");
+
+        abort();
+    }
+
+    const PatternSet *set = handle.set;
+
+    LinePattern anyBlack = 0;
+    LinePattern allBlack = FULL_LINE_MASK;
+
+    size_t validCount = 0;
+
+    for (size_t i = 0;
+         i < set->patternCount;
+         i++) {
+
+        LinePattern pattern =
+            set->patterns[i];
+
+        /*
+         * pattern 不可將已知 EMPTY 塗黑。
+         */
+        if ((pattern & knownEmpty) != 0) {
+            continue;
+        }
+
+        /*
+         * pattern 必須包含所有已知 BLACK。
+         */
+        if ((pattern & knownBlack) !=
+            knownBlack) {
+            continue;
+        }
+
+        anyBlack |= pattern;
+        allBlack &= pattern;
+        validCount++;
+    }
+
+    if (validCount == 0) {
+        ReleasePatternSet(&handle);
+        return result;
+    }
+
+    result.feasible = true;
+
+    for (int i = 0; i < BOARD_SIZE; i++) {
+        LinePattern bit =
+            UINT32_C(1) << i;
+
+        if ((allBlack & bit) != 0) {
+            result.cells[i] = BLACK;
+        }
+        else if ((anyBlack & bit) == 0) {
+            result.cells[i] = EMPTY;
+        }
+        else {
+            result.cells[i] = UNKNOWN;
+        }
+    }
+
+    ReleasePatternSet(&handle);
+    return result;
 }
+
+// static LineResult SolveLineChecked(
+//     const CellState line[BOARD_SIZE],
+//     const Clue *clue)
+// {
+//     LineResult uncached =
+//         SolveLinePattern(line, clue);
+
+//     LineResult cached =
+//         SolveLine(line, clue);
+
+//     if (!SameLineResult(
+//             &uncached,
+//             &cached)) {
+
+//         fprintf(
+//             stderr,
+//             "Cached SolveLine mismatch\n");
+
+//         abort();
+//     }
+
+//     return cached;
+// }
 
 // ------------------------- [[ propagation ]] -------------------------
 
@@ -2460,6 +3088,46 @@ int main(void) {
         free(puzzle);
 
     }
+
+    printf("\nPattern cache statistics:\n");
+    printf(
+        "entries          = %zu\n",
+        patternCache.entryCount);
+
+    printf(
+        "patterns         = %zu\n",
+        patternCache.patternCount);
+
+    printf(
+        "memory           = %.2f MB\n",
+        (double)patternCache.memoryBytes /
+            (1024.0 * 1024.0));
+
+    printf(
+        "hits             = %llu\n",
+        patternCache.hits);
+
+    printf(
+        "misses           = %llu\n",
+        patternCache.misses);
+
+    printf(
+        "uncached builds  = %llu\n",
+        patternCache.uncachedBuilds);
+
+    unsigned long long totalLookups =
+        patternCache.hits +
+        patternCache.misses;
+
+    if (totalLookups > 0) {
+        printf(
+            "hit rate         = %.2f%%\n",
+            100.0 *
+            (double)patternCache.hits /
+            (double)totalLookups);
+    }
+
+    DestroyPatternCache();
 
     // PrintBoard(puzzle);
     // ShowExeTime(start, end);
