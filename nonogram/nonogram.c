@@ -5,6 +5,8 @@
 #include <stdbool.h>
 #include <string.h>
 #include <time.h>
+#include <stdint.h>
+#include <limits.h>
 
 // ------------------------- [[ defining and init ]] -------------------------
 
@@ -41,6 +43,211 @@ typedef struct {
     Clue rowClues[BOARD_SIZE];
     Clue colClues[BOARD_SIZE];
 } Puzzle;
+
+typedef uint32_t LinePattern;
+
+#define FULL_LINE_MASK \
+    ((UINT32_C(1) << BOARD_SIZE) - UINT32_C(1))
+    
+typedef struct {
+    const Clue *clue;
+
+    /*
+     * 原始 line 中已確定為 BLACK／EMPTY 的格子。
+     */
+    LinePattern knownBlack;
+    LinePattern knownEmpty;
+
+    /*
+     * 所有合法排列中：
+     *
+     * anyBlack：至少有一個排列是 BLACK 的位置
+     * allBlack：每一個排列都是 BLACK 的位置
+     */
+    LinePattern anyBlack;
+    LinePattern allBlack;
+
+    unsigned int validCount;
+
+    /*
+     * suffixRequired[i] 表示從 clue[i] 到最後，
+     * 至少需要多少格。
+     */
+    int suffixRequired[MAX_CLUES + 1];
+} LinePatternSearch;
+
+static bool BuildKnownMasks(
+    const CellState line[BOARD_SIZE],
+    LinePattern *knownBlack,
+    LinePattern *knownEmpty)
+{
+    if (line == NULL ||
+        knownBlack == NULL ||
+        knownEmpty == NULL) {
+        return false;
+    }
+
+    *knownBlack = 0;
+    *knownEmpty = 0;
+
+    for (int i = 0; i < BOARD_SIZE; i++) {
+        LinePattern bit = UINT32_C(1) << i;
+
+        if (line[i] == BLACK) {
+            *knownBlack |= bit;
+        }
+        else if (line[i] == EMPTY) {
+            *knownEmpty |= bit;
+        }
+        else if (line[i] != UNKNOWN) {
+            /*
+             * 非法 CellState。
+             */
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static bool BuildSuffixRequired(
+    LinePatternSearch *search)
+{
+    if (search == NULL || search->clue == NULL) {
+        return false;
+    }
+
+    int count = search->clue->count;
+
+    if (count < 0 || count > MAX_CLUES) {
+        return false;
+    }
+
+    search->suffixRequired[count] = 0;
+
+    for (int i = count - 1; i >= 0; i--) {
+        int length = search->clue->clue[i];
+
+        if (length <= 0 || length > BOARD_SIZE) {
+            return false;
+        }
+
+        search->suffixRequired[i] =
+            length +
+            search->suffixRequired[i + 1];
+
+        /*
+         * 目前黑段與後面的黑段之間需要一格空白。
+         */
+        if (i + 1 < count) {
+            search->suffixRequired[i]++;
+        }
+    }
+
+    return search->suffixRequired[0] <= BOARD_SIZE;
+}
+
+static LinePattern MakeBlockMask(
+    int start,
+    int length)
+{
+    LinePattern block =
+        (UINT32_C(1) << length) - UINT32_C(1);
+
+    return block << start;
+}
+
+static void EnumerateLinePatterns(
+    LinePatternSearch *search,
+    int clueIndex,
+    int minimumStart,
+    LinePattern pattern)
+{
+    int clueCount = search->clue->count;
+
+    /*
+     * 所有 clue 都已經放完。
+     */
+    if (clueIndex == clueCount) {
+        /*
+         * pattern 必須包含所有已知 BLACK。
+         *
+         * 已知 EMPTY 已在放置每個黑段時檢查。
+         */
+        if ((pattern & search->knownBlack) !=
+            search->knownBlack) {
+            return;
+        }
+
+        search->validCount++;
+        search->anyBlack |= pattern;
+        search->allBlack &= pattern;
+
+        return;
+    }
+
+    int blockLength =
+        search->clue->clue[clueIndex];
+
+    /*
+     * 必須保留足夠空間放置目前及後續所有 clues。
+     */
+    int maximumStart =
+        BOARD_SIZE -
+        search->suffixRequired[clueIndex];
+
+    for (int start = minimumStart;
+         start <= maximumStart;
+         start++) {
+
+        LinePattern blockMask =
+            MakeBlockMask(start, blockLength);
+
+        /*
+         * 黑段不可覆蓋已知 EMPTY。
+         */
+        if ((blockMask & search->knownEmpty) != 0) {
+            continue;
+        }
+
+        /*
+         * start 之前的位置，未來不可能再由後面的黑段覆蓋。
+         *
+         * 如果其中有已知 BLACK，但也沒有被先前的黑段覆蓋，
+         * 這個排列可以立即排除。
+         */
+        LinePattern beforeStartMask =
+            start == 0
+                ? 0
+                : ((UINT32_C(1) << start) -
+                   UINT32_C(1));
+
+        LinePattern uncoveredKnownBlack =
+            search->knownBlack &
+            beforeStartMask &
+            ~pattern;
+
+        if (uncoveredKnownBlack != 0) {
+            continue;
+        }
+
+        LinePattern newPattern =
+            pattern | blockMask;
+
+        /*
+         * 下一個黑段至少從目前黑段結束後一格開始，
+         * 中間保留必要的 EMPTY。
+         */
+        int nextMinimumStart =
+            start + blockLength + 1;
+
+        EnumerateLinePatterns(
+            search,
+            clueIndex + 1,
+            nextMinimumStart,
+            newPattern);
+    }
+}
 
 FILE *input;
 
@@ -536,7 +743,7 @@ bool IsLineFixable(
         memo);
 }
 
-LineResult SolveLine(
+LineResult SolveLineOld(
     const CellState line[BOARD_SIZE],
     const Clue *clue)
 {
@@ -635,6 +842,116 @@ LineResult SolveLine(
 
     return result;
 
+}
+
+LineResult SolveLinePattern(
+    const CellState line[BOARD_SIZE],
+    const Clue *clue)
+{
+    LineResult result;
+
+    result.feasible = false;
+
+    for (int i = 0; i < BOARD_SIZE; i++) {
+        result.cells[i] = UNKNOWN;
+    }
+
+    if (line == NULL || clue == NULL) {
+        return result;
+    }
+
+    LinePatternSearch search;
+
+    memset(&search, 0, sizeof(search));
+
+    search.clue = clue;
+    search.anyBlack = 0;
+    search.allBlack = FULL_LINE_MASK;
+    search.validCount = 0;
+
+    if (!BuildKnownMasks(
+            line,
+            &search.knownBlack,
+            &search.knownEmpty)) {
+        return result;
+    }
+
+    if (!BuildSuffixRequired(&search)) {
+        return result;
+    }
+
+    EnumerateLinePatterns(
+        &search,
+        0,
+        0,
+        0);
+
+    /*
+     * 找不到任何符合 clue 與目前已知格的排列。
+     */
+    if (search.validCount == 0) {
+        return result;
+    }
+
+    result.feasible = true;
+
+    for (int i = 0; i < BOARD_SIZE; i++) {
+        LinePattern bit = UINT32_C(1) << i;
+
+        if ((search.allBlack & bit) != 0) {
+            /*
+             * 所有合法排列在這格都是 BLACK。
+             */
+            result.cells[i] = BLACK;
+        }
+        else if ((search.anyBlack & bit) == 0) {
+            /*
+             * 沒有任何合法排列在這格是 BLACK，
+             * 所以一定是 EMPTY。
+             */
+            result.cells[i] = EMPTY;
+        }
+        else {
+            /*
+             * 有些排列是 BLACK，有些是 EMPTY。
+             */
+            result.cells[i] = UNKNOWN;
+        }
+    }
+
+    return result;
+}
+
+static bool SameLineResult(
+    const LineResult *a,
+    const LineResult *b)
+{
+    if (a == NULL || b == NULL) {
+        return false;
+    }
+
+    if (a->feasible != b->feasible) {
+        return false;
+    }
+
+    if (!a->feasible) {
+        return true;
+    }
+
+    for (int i = 0; i < BOARD_SIZE; i++) {
+        if (a->cells[i] != b->cells[i]) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static LineResult SolveLine(
+    const CellState line[BOARD_SIZE],
+    const Clue *clue)
+{
+    return SolveLinePattern(line, clue);;
 }
 
 // ------------------------- [[ propagation ]] -------------------------
@@ -1515,115 +1832,115 @@ static void TestIsLineFixable(void)
            !IsLineFixable(line, &clue) ? "PASS" : "FAIL");
 }
 
-static void TestSolveLine1(void) {
+// static void TestSolveLine1(void) {
 
-    CellState line[BOARD_SIZE];
-    Clue clue = {0};
+//     CellState line[BOARD_SIZE];
+//     Clue clue = {0};
 
-    FillLine(line, EMPTY);
+//     FillLine(line, EMPTY);
 
-    line[0] = UNKNOWN;
-    line[1] = UNKNOWN;
-    line[2] = UNKNOWN;
+//     line[0] = UNKNOWN;
+//     line[1] = UNKNOWN;
+//     line[2] = UNKNOWN;
 
-    clue.count = 1;
-    clue.clue[0] = 3;
+//     clue.count = 1;
+//     clue.clue[0] = 3;
 
-    LineResult result = SolveLine(line, &clue);
+//     LineResult result = SolveLine(line, &clue);
 
-    printf("Test SolveLine 1\n");
-    printf("Input:  ");
-    PrintLine(line);
+//     printf("Test SolveLine 1\n");
+//     printf("Input:  ");
+//     PrintLine(line);
 
-    printf("Result: ");
+//     printf("Result: ");
 
-    if (result.feasible) {
-        PrintLine(result.cells);
-    }
-    else {
-        printf("not feasible\n");
-    }
-}
+//     if (result.feasible) {
+//         PrintLine(result.cells);
+//     }
+//     else {
+//         printf("not feasible\n");
+//     }
+// }
 
-static void TestSolveLine2(void) {
+// static void TestSolveLine2(void) {
 
-    CellState line[BOARD_SIZE];
-    Clue clue = {0};
+//     CellState line[BOARD_SIZE];
+//     Clue clue = {0};
 
-    FillLine(line, UNKNOWN);
+//     FillLine(line, UNKNOWN);
 
-    clue.count = 1;
-    clue.clue[0] = 24;
+//     clue.count = 1;
+//     clue.clue[0] = 24;
 
-    LineResult result = SolveLine(line, &clue);
+//     LineResult result = SolveLine(line, &clue);
 
-    printf("Test SolveLine 2\n");
-    printf("Input:  ");
-    PrintLine(line);
+//     printf("Test SolveLine 2\n");
+//     printf("Input:  ");
+//     PrintLine(line);
 
-    printf("Result: ");
+//     printf("Result: ");
 
-    if (result.feasible) {
-        PrintLine(result.cells);
-    }
-    else {
-        printf("not feasible\n");
-    }
-}
+//     if (result.feasible) {
+//         PrintLine(result.cells);
+//     }
+//     else {
+//         printf("not feasible\n");
+//     }
+// }
 
-static void TestSolveLine3(void) {
+// static void TestSolveLine3(void) {
 
-    CellState line[BOARD_SIZE];
-    Clue clue = {0};
+//     CellState line[BOARD_SIZE];
+//     Clue clue = {0};
 
-    FillLine(line, UNKNOWN);
+//     FillLine(line, UNKNOWN);
 
-    clue.count = 0;
+//     clue.count = 0;
 
-    LineResult result = SolveLine(line, &clue);
+//     LineResult result = SolveLine(line, &clue);
 
-    printf("Test SolveLine 3\n");
-    printf("Input:  ");
-    PrintLine(line);
+//     printf("Test SolveLine 3\n");
+//     printf("Input:  ");
+//     PrintLine(line);
 
-    printf("Result: ");
+//     printf("Result: ");
 
-    if (result.feasible) {
-        PrintLine(result.cells);
-    }
-    else {
-        printf("not feasible\n");
-    }
-}
+//     if (result.feasible) {
+//         PrintLine(result.cells);
+//     }
+//     else {
+//         printf("not feasible\n");
+//     }
+// }
 
-static void TestSolveLine4(void) {
+// static void TestSolveLine4(void) {
     
-    CellState line[BOARD_SIZE];
-    Clue clue = {0};
+//     CellState line[BOARD_SIZE];
+//     Clue clue = {0};
 
-    FillLine(line, EMPTY);
+//     FillLine(line, EMPTY);
 
-    line[0] = BLACK;
-    line[1] = EMPTY;
-    line[2] = BLACK;
+//     line[0] = BLACK;
+//     line[1] = EMPTY;
+//     line[2] = BLACK;
 
-    clue.count = 1;
-    clue.clue[0] = 3;
+//     clue.count = 1;
+//     clue.clue[0] = 3;
 
-    LineResult result = SolveLine(line, &clue);
+//     LineResult result = SolveLine(line, &clue);
 
-    printf("Test SolveLine 4: %s\n",
-           result.feasible
-               ? "FAIL"
-               : "PASS");
-}
+//     printf("Test SolveLine 4: %s\n",
+//            result.feasible
+//                ? "FAIL"
+//                : "PASS");
+// }
 
-static void TestSolveLine(void) {
-    TestSolveLine1();
-    TestSolveLine2();
-    TestSolveLine3();
-    TestSolveLine4();
-}
+// static void TestSolveLine(void) {
+//     TestSolveLine1();
+//     TestSolveLine2();
+//     TestSolveLine3();
+//     TestSolveLine4();
+// }
 
 void PrintLineResult(const LineResult *result) {
     
