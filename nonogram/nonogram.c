@@ -1,5 +1,8 @@
 // 25x25 nonogram solver
 
+// ------------------------- [[ includes/defines ]] -------------------------
+
+// includes
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -8,45 +11,12 @@
 #include <stdint.h>
 #include <stddef.h>
 
-// ------------------------- [[ defining and init ]] -------------------------
-
+// defines
 #define BOARD_SIZE 25
 #define MAX_CLUES (BOARD_SIZE + 1) / 2 // 1 1 1 1 ... 1 = 13 * 1s
 #define PUZZLE_COUNT 1000
 
-#define SHOULD_PRINT_STEPS false
-
-typedef struct {
-    unsigned long long fixDPCalls;
-    unsigned long long isLineFixableCalls;
-    unsigned long long solveLineCalls;
-    unsigned long long propagateCalls;
-    unsigned long long probeCellCalls;
-    unsigned long long fullyProbeCalls;
-    unsigned long long backtrackNodes;
-} PerformanceStats;
-
-static PerformanceStats performanceStats;
-
-typedef enum {
-    EMPTY = 0,
-    BLACK = 1,
-    UNKNOWN = 2
-} CellState;
-
-typedef struct {
-    int count; // r = number of black segments in the line
-    int clue[MAX_CLUES]; // d = lengths of the ith black segments
-} Clue; // description
-
-typedef struct {
-    CellState board[BOARD_SIZE][BOARD_SIZE]; // i = row, j = col
-
-    Clue rowClues[BOARD_SIZE];
-    Clue colClues[BOARD_SIZE];
-} Puzzle;
-
-typedef uint32_t LinePattern;
+#define SHOULD_PRINT_STEPS true
 
 #define FULL_LINE_MASK \
     ((UINT32_C(1) << BOARD_SIZE) - UINT32_C(1))
@@ -61,6 +31,84 @@ typedef uint32_t LinePattern;
  */
 #define PATTERN_CACHE_MAX_BYTES \
     ((size_t)256 * 1024 * 1024)
+
+#define LINE_STATE_CACHE_CAPACITY (UINT32_C(1) << 19)
+#define LINE_STATE_CACHE_MASK (LINE_STATE_CACHE_CAPACITY - 1)
+#define LINE_STATE_CACHE_PROBE_LIMIT 16
+
+#define ENABLE_LINE_STATE_CACHE 1
+
+#define MEMO_UNVISITED -1
+#define MEMO_FALSE 0
+#define MEMO_TRUE 1
+
+#define LINE_TASK_COUNT (BOARD_SIZE * 2)
+
+
+// ------------------------- [[ enum/struct ]] -------------------------
+
+// enums
+typedef enum {
+    EMPTY = 0,
+    BLACK = 1,
+    UNKNOWN = 2
+} CellState;
+
+typedef enum {
+    SELECT_CELL_OK,
+    SELECT_CELL_SOLVED,
+    SELECT_CELL_CONTRADICTION
+} SelectCellStatus;
+
+typedef enum {
+    BEST_LINE_NONE,
+    BEST_LINE_ROW,
+    BEST_LINE_COL
+} BestLineType;
+
+typedef enum {
+    PROPAGATION_CONTRADICTION, // at least one line no ans
+    PROPAGATION_STABLE, // cant get new info but still got unknown
+    PROPAGATION_SOLVED // all cells are solved
+} PropagationStatus;
+
+typedef enum {
+    PROBE_CONTRADICTION, // no ans
+    PROBE_NO_CHANGE, // no new info
+    PROBE_CHANGED, // updated
+    PROBE_SOLVED // solved
+} ProbeStatus;
+
+typedef enum {
+    BACKTRACK_SOLVED,
+    BACKTRACK_NO_SOLUTION,
+    BACKTRACK_ERROR
+} BacktrackingStatus;
+
+// structs
+typedef struct {
+    unsigned long long fixDPCalls;
+    unsigned long long isLineFixableCalls;
+    unsigned long long solveLineCalls;
+    unsigned long long propagateCalls;
+    unsigned long long probeCellCalls;
+    unsigned long long fullyProbeCalls;
+    unsigned long long backtrackNodes;
+} PerformanceStats;
+
+typedef struct {
+    int count; // r = number of black segments in the line
+    int clue[MAX_CLUES]; // d = lengths of the ith black segments
+} Clue; // description
+
+typedef struct {
+    CellState board[BOARD_SIZE][BOARD_SIZE]; // i = row, j = col
+
+    Clue rowClues[BOARD_SIZE];
+    Clue colClues[BOARD_SIZE];
+} Puzzle;
+
+typedef uint32_t LinePattern;
 
 typedef struct {
     const Clue *clue;
@@ -88,6 +136,450 @@ typedef struct {
      */
     int suffixRequired[MAX_CLUES + 1];
 } LinePatternSearch;
+
+typedef struct PatternSet {
+    int clueCount;
+    int clues[MAX_CLUES];
+
+    LinePattern *patterns;
+    size_t patternCount;
+    size_t patternCapacity;
+
+    /*
+     * hash bucket 中的下一個節點。
+     */
+    struct PatternSet *next;
+} PatternSet;
+
+typedef struct {
+    PatternSet *buckets[PATTERN_CACHE_BUCKETS];
+
+    size_t entryCount;
+    size_t patternCount;
+    size_t memoryBytes;
+
+    unsigned long long hits;
+    unsigned long long misses;
+    unsigned long long uncachedBuilds;
+} PatternCache;
+
+typedef struct {
+    PatternSet *set;
+    const Clue *clue;
+
+    int suffixRequired[MAX_CLUES + 1];
+
+    bool failed;
+} PatternBuilder;
+
+typedef struct {
+    PatternSet *set;
+
+    /*
+     * true 表示這不是 cache 所擁有的，
+     * 使用完後要自行釋放。
+     */
+    bool temporary;
+} PatternHandle;
+
+typedef struct {
+    bool occupied;
+
+    /*
+     * PatternSet 在整個 pattern cache 生命週期內
+     * 位址固定，因此可作為 clue 身分。
+     */
+    const PatternSet *patternSet;
+
+    LinePattern knownBlack;
+    LinePattern knownEmpty;
+
+    /*
+     * 過濾後的結果。
+     */
+    LinePattern anyBlack;
+    LinePattern allBlack;
+    uint32_t validCount;
+
+    uint32_t blackCount[BOARD_SIZE];
+} LineStateCacheEntry;
+
+typedef struct {
+    LineStateCacheEntry *entries;
+
+    unsigned long long hits;
+    unsigned long long misses;
+    unsigned long long inserts;
+    unsigned long long replacements;
+} LineStateCache;
+
+typedef struct {
+    bool feasible; // has answer or not
+    CellState cells[BOARD_SIZE]; // what it looks
+
+    /*
+     * 與目前 line 相容的合法 pattern 數量。
+     */
+    uint32_t candidateCount;
+
+    /*
+     * blackCandidateCount[i]：
+     * 在所有合法候選 patterns 中，
+     * 第 i 格為 BLACK 的 pattern 數量。
+     */
+    uint32_t blackCandidateCount[BOARD_SIZE];
+} LineResult;
+
+typedef struct {
+    uint32_t validCount;
+    uint32_t blackCount[BOARD_SIZE];
+} LineCandidateStats;
+
+typedef struct {
+    int tasks[LINE_TASK_COUNT];
+    int head;
+    int tail;
+    int count;
+
+    /*
+     * queued[task] 表示該工作目前是否已在佇列中，
+     * 避免同一條線重複加入。
+     */
+    bool queued[LINE_TASK_COUNT];
+} LineQueue; // circular queue
+
+typedef struct {
+    unsigned long long nodes;
+    unsigned long long branches;
+    unsigned long long contradictions;
+    int maxDepth;
+} BacktrackingStats;
+
+
+// ------------------------- [[ gloabal vars ]] -------------------------
+
+static PerformanceStats performanceStats;
+static PatternCache patternCache;
+static LineStateCache lineStateCache;
+static unsigned long long patternChecks = 0;
+static unsigned long long patternScanCalls = 0;
+static size_t maximumPatternSetSize = 0;
+FILE *input;
+
+// ------------------------- [[ functions ]] -------------------------
+
+// ------------ [[ general ]] ------------
+
+Puzzle *CreatePuzzle() {
+
+    Puzzle *puzzle = malloc(sizeof(*puzzle));
+
+    // init board to unknown
+    for (int row = 0; row < BOARD_SIZE; row++) {
+
+        for (int col = 0; col < BOARD_SIZE; col++) {
+            puzzle->board[row][col] = UNKNOWN;
+        }
+
+    }
+
+    if (SHOULD_PRINT_STEPS) {
+        printf("puzzle created\n");
+    }
+
+    return puzzle;
+
+}
+
+CellState GetCell(Puzzle *puzzle, int row, int col) {
+    return puzzle->board[row][col];
+}
+
+void SetBoard(
+    Puzzle *puzzle,
+    int row,
+    int col,
+    CellState state)
+{
+    puzzle->board[row][col] = state;
+}
+
+void CopyRowToLine(const Puzzle *puzzle, int row, CellState line[BOARD_SIZE]) {
+
+    for (int col = 0; col < BOARD_SIZE; col++) {
+        line[col] = puzzle->board[row][col];
+    }
+
+}
+
+void CopyColToLine(const Puzzle *puzzle, int col, CellState line[BOARD_SIZE]) {
+
+    for (int row = 0; row < BOARD_SIZE; row++) {
+        line[row] = puzzle->board[row][col];
+    }
+    
+}
+
+// read clues for current puzzle, former 25 = row clues, later 25 = col clues
+void ReadClues(int puzzleNum, Puzzle *puzzle) {
+
+    if (SHOULD_PRINT_STEPS) {
+        printf("reading clues for puzzle number: %d\n", puzzleNum);
+    }
+
+    char line[256];
+
+    // read a line
+    while (fgets(line, sizeof(line), input) != NULL) {
+
+        // puzzle number found
+        if (line[0] == '$') {
+
+            int num = 0;
+
+            if (sscanf(line + 1, "%d", &num) == 1) {
+
+                if (num == puzzleNum) {
+
+                    // store clues (first 25 lines are row clues, later 25 lines are column clues)
+                    for (int i = 0; i < BOARD_SIZE; i++) {
+
+                        // former 25 for row clues
+                        if (fgets(line, sizeof(line), input) == NULL) {
+                            break;
+                        }
+
+                        int clueCount = 0;
+
+                        char *token = strtok(line, "\t\n"); // split line into tokens
+
+                        while (token != NULL && clueCount < MAX_CLUES) {
+
+                            puzzle->rowClues[i].clue[clueCount] = atoi(token);
+                            clueCount++;
+                            token = strtok(NULL, "\t\n");
+
+                        }
+
+                        puzzle->rowClues[i].count = clueCount;
+
+                    }
+
+                    // later 25 for column clues
+                    for (int j = 0; j < BOARD_SIZE; j++) {
+
+                        if (fgets(line, sizeof(line), input) == NULL) {
+                            break;
+                        }
+
+                        int clueCount = 0;
+                        char *token = strtok(line, "\t\n"); // split line into tokens
+
+                        while (token != NULL && clueCount < MAX_CLUES) {
+
+                            puzzle->colClues[j].clue[clueCount] = atoi(token);
+                            clueCount++;
+                            token = strtok(NULL, "\t\n");
+
+                        }
+
+                        puzzle->colClues[j].count = clueCount;
+
+                    }
+
+                    if (SHOULD_PRINT_STEPS) {
+                        printf("clues read successfully for puzzle number: %d\n", puzzleNum);
+                    }
+
+                    break;
+
+                }
+
+            }
+
+        }
+
+    }
+
+}
+
+void PrintBoard(Puzzle *puzzle) {
+
+    for (int row = 0; row < BOARD_SIZE; row++) {
+
+        for (int col = 0; col < BOARD_SIZE; col++) {
+
+            CellState cell = GetCell(puzzle, row, col);
+
+            if (cell == EMPTY) {
+                printf("0");
+            } else if (cell == BLACK) {
+                printf("1");
+            } else {
+                printf("u");
+            }
+
+            if (col != BOARD_SIZE - 1) {
+                printf("\t");
+            }
+        }
+
+        printf("\n");
+    }
+
+}
+
+void PrintLine(const CellState line[BOARD_SIZE]) {
+
+    for (int i = 0; i < BOARD_SIZE; i++) {
+
+        CellState cell = line[i];
+
+        if (cell == EMPTY) {
+            printf("0");
+        } else if (cell == BLACK) {
+            printf("1");
+        } else {
+            printf("u");
+        }
+        
+    }
+
+    printf("\n");
+
+}
+
+void ShowExeTime(clock_t start, clock_t end) {
+    double exeTime = (double)(end - start) / CLOCKS_PER_SEC;
+    printf("%6.3f s\n", exeTime);
+}
+
+bool ValidateSolvedLine(
+    const CellState line[BOARD_SIZE],
+    const Clue *clue)
+{
+    if (line == NULL || clue == NULL) {
+        return false;
+    }
+
+    int clueIndex = 0;
+    int runLength = 0;
+
+    /*
+     * i == BOARD_SIZE 時視為額外的 EMPTY，
+     * 用來結束尾端黑段。
+     */
+    for (int i = 0; i <= BOARD_SIZE; i++) {
+        CellState state =
+            i < BOARD_SIZE ? line[i] : EMPTY;
+
+        if (state != BLACK && state != EMPTY) {
+            return false;
+        }
+
+        if (state == BLACK) {
+            runLength++;
+        }
+        else if (runLength > 0) {
+            if (clueIndex >= clue->count) {
+                return false;
+            }
+
+            if (clue->clue[clueIndex] != runLength) {
+                return false;
+            }
+
+            clueIndex++;
+            runLength = 0;
+        }
+    }
+
+    return clueIndex == clue->count;
+}
+
+bool ValidateSolvedPuzzle(const Puzzle *puzzle) {
+    
+    if (puzzle == NULL) {
+        return false;
+    }
+
+    CellState line[BOARD_SIZE];
+
+    for (int row = 0; row < BOARD_SIZE; row++) {
+        CopyRowToLine(
+            puzzle,
+            row,
+            line);
+
+        if (!ValidateSolvedLine(
+                line,
+                &puzzle->rowClues[row])) {
+            return false;
+        }
+    }
+
+    for (int col = 0; col < BOARD_SIZE; col++) {
+        CopyColToLine(
+            puzzle,
+            col,
+            line);
+
+        if (!ValidateSolvedLine(
+                line,
+                &puzzle->colClues[col])) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool WritePuzzleAnswer(
+    const char *fileName,
+    const Puzzle *puzzle,
+    int puzzleNumber)
+{
+    FILE *out = fopen(fileName, "w");
+
+    if (out == NULL) {
+        return false;
+    }
+
+    fprintf(out, "$%d\n", puzzleNumber);
+
+    for (int row = 0; row < BOARD_SIZE; row++) {
+        for (int col = 0; col < BOARD_SIZE; col++) {
+            CellState state =
+                puzzle->board[row][col];
+
+            if (state == EMPTY) {
+                fputc('0', out);
+            }
+            else if (state == BLACK) {
+                fputc('1', out);
+            }
+            else {
+                fputc('?', out);
+            }
+
+            if (col + 1 < BOARD_SIZE) {
+                fputc('\t', out);
+            }
+        }
+
+        fputc('\n', out);
+    }
+
+    bool succeeded = !ferror(out);
+
+    if (fclose(out) != 0) {
+        succeeded = false;
+    }
+
+    return succeeded;
+}
+
+// ------------ [[ pattern cache ]] ------------
 
 static bool BuildKnownMasks(
     const CellState line[BOARD_SIZE],
@@ -259,53 +751,6 @@ static void EnumerateLinePatterns(
             newPattern);
     }
 }
-
-typedef struct PatternSet {
-    int clueCount;
-    int clues[MAX_CLUES];
-
-    LinePattern *patterns;
-    size_t patternCount;
-    size_t patternCapacity;
-
-    /*
-     * hash bucket 中的下一個節點。
-     */
-    struct PatternSet *next;
-} PatternSet;
-
-typedef struct {
-    PatternSet *buckets[PATTERN_CACHE_BUCKETS];
-
-    size_t entryCount;
-    size_t patternCount;
-    size_t memoryBytes;
-
-    unsigned long long hits;
-    unsigned long long misses;
-    unsigned long long uncachedBuilds;
-} PatternCache;
-
-typedef struct {
-    PatternSet *set;
-    const Clue *clue;
-
-    int suffixRequired[MAX_CLUES + 1];
-
-    bool failed;
-} PatternBuilder;
-
-typedef struct {
-    PatternSet *set;
-
-    /*
-     * true 表示這不是 cache 所擁有的，
-     * 使用完後要自行釋放。
-     */
-    bool temporary;
-} PatternHandle;
-
-static PatternCache patternCache;
 
 static uint64_t HashClue(const Clue *clue)
 {
@@ -756,46 +1201,7 @@ static void DestroyPatternCache(void)
         sizeof(patternCache));
 }
 
-
-#define LINE_STATE_CACHE_CAPACITY (UINT32_C(1) << 19)
-#define LINE_STATE_CACHE_MASK (LINE_STATE_CACHE_CAPACITY - 1)
-#define LINE_STATE_CACHE_PROBE_LIMIT 16
-
-#define ENABLE_LINE_STATE_CACHE 1
-
-typedef struct {
-    bool occupied;
-
-    /*
-     * PatternSet 在整個 pattern cache 生命週期內
-     * 位址固定，因此可作為 clue 身分。
-     */
-    const PatternSet *patternSet;
-
-    LinePattern knownBlack;
-    LinePattern knownEmpty;
-
-    /*
-     * 過濾後的結果。
-     */
-    LinePattern anyBlack;
-    LinePattern allBlack;
-    uint32_t validCount;
-} LineStateCacheEntry;
-
-typedef struct {
-    LineStateCacheEntry *entries;
-
-    unsigned long long hits;
-    unsigned long long misses;
-    unsigned long long inserts;
-    unsigned long long replacements;
-} LineStateCache;
-
-static LineStateCache lineStateCache;
-static unsigned long long patternChecks = 0;
-static unsigned long long patternScanCalls = 0;
-static size_t maximumPatternSetSize = 0;
+// ------------ [[ line-state cache ]] ------------
 
 static bool InitializeLineStateCache(void)
 {
@@ -1056,338 +1462,7 @@ static void PrintLineStateCacheStats(void)
     }
 }
 
-FILE *input;
-
-Puzzle *CreatePuzzle() {
-
-    Puzzle *puzzle = malloc(sizeof(*puzzle));
-
-    // init board to unknown
-    for (int row = 0; row < BOARD_SIZE; row++) {
-
-        for (int col = 0; col < BOARD_SIZE; col++) {
-            puzzle->board[row][col] = UNKNOWN;
-        }
-
-    }
-
-    if (SHOULD_PRINT_STEPS) {
-        printf("puzzle created\n");
-    }
-
-    return puzzle;
-
-}
-
-CellState GetCell(Puzzle *puzzle, int row, int col) {
-    return puzzle->board[row][col];
-}
-
-void SetBoard(
-    Puzzle *puzzle,
-    int row,
-    int col,
-    CellState state)
-{
-    puzzle->board[row][col] = state;
-}
-
-void CopyRowToLine(const Puzzle *puzzle, int row, CellState line[BOARD_SIZE]) {
-
-    for (int col = 0; col < BOARD_SIZE; col++) {
-        line[col] = puzzle->board[row][col];
-    }
-
-}
-
-void CopyColToLine(const Puzzle *puzzle, int col, CellState line[BOARD_SIZE]) {
-
-    for (int row = 0; row < BOARD_SIZE; row++) {
-        line[row] = puzzle->board[row][col];
-    }
-    
-}
-
-// read clues for current puzzle, former 25 = row clues, later 25 = col clues
-void ReadClues(int puzzleNum, Puzzle *puzzle) {
-
-    if (SHOULD_PRINT_STEPS) {
-        printf("reading clues for puzzle number: %d\n", puzzleNum);
-    }
-
-    char line[256];
-
-    // read a line
-    while (fgets(line, sizeof(line), input) != NULL) {
-
-        // puzzle number found
-        if (line[0] == '$') {
-
-            int num = 0;
-
-            if (sscanf(line + 1, "%d", &num) == 1) {
-
-                if (num == puzzleNum) {
-
-                    // store clues (first 25 lines are row clues, later 25 lines are column clues)
-                    for (int i = 0; i < BOARD_SIZE; i++) {
-
-                        // former 25 for row clues
-                        if (fgets(line, sizeof(line), input) == NULL) {
-                            break;
-                        }
-
-                        int clueCount = 0;
-
-                        char *token = strtok(line, "\t\n"); // split line into tokens
-
-                        while (token != NULL && clueCount < MAX_CLUES) {
-
-                            puzzle->rowClues[i].clue[clueCount] = atoi(token);
-                            clueCount++;
-                            token = strtok(NULL, "\t\n");
-
-                        }
-
-                        puzzle->rowClues[i].count = clueCount;
-
-                    }
-
-                    // later 25 for column clues
-                    for (int j = 0; j < BOARD_SIZE; j++) {
-
-                        if (fgets(line, sizeof(line), input) == NULL) {
-                            break;
-                        }
-
-                        int clueCount = 0;
-                        char *token = strtok(line, "\t\n"); // split line into tokens
-
-                        while (token != NULL && clueCount < MAX_CLUES) {
-
-                            puzzle->colClues[j].clue[clueCount] = atoi(token);
-                            clueCount++;
-                            token = strtok(NULL, "\t\n");
-
-                        }
-
-                        puzzle->colClues[j].count = clueCount;
-
-                    }
-
-                    if (SHOULD_PRINT_STEPS) {
-                        printf("clues read successfully for puzzle number: %d\n", puzzleNum);
-                    }
-
-                    break;
-
-                }
-
-            }
-
-        }
-
-    }
-
-}
-
-void PrintBoard(Puzzle *puzzle) {
-
-    for (int row = 0; row < BOARD_SIZE; row++) {
-
-        for (int col = 0; col < BOARD_SIZE; col++) {
-
-            CellState cell = GetCell(puzzle, row, col);
-
-            if (cell == EMPTY) {
-                printf("0");
-            } else if (cell == BLACK) {
-                printf("1");
-            } else {
-                printf("u");
-            }
-
-            if (col != BOARD_SIZE - 1) {
-                printf("\t");
-            }
-        }
-
-        printf("\n");
-    }
-
-}
-
-void PrintLine(const CellState line[BOARD_SIZE]) {
-
-    for (int i = 0; i < BOARD_SIZE; i++) {
-
-        CellState cell = line[i];
-
-        if (cell == EMPTY) {
-            printf("0");
-        } else if (cell == BLACK) {
-            printf("1");
-        } else {
-            printf("u");
-        }
-        
-    }
-
-    printf("\n");
-
-}
-
-void ShowExeTime(clock_t start, clock_t end) {
-    double exeTime = (double)(end - start) / CLOCKS_PER_SEC;
-    printf("%6.3f s\n", exeTime);
-}
-
-bool ValidateSolvedLine(
-    const CellState line[BOARD_SIZE],
-    const Clue *clue)
-{
-    if (line == NULL || clue == NULL) {
-        return false;
-    }
-
-    int clueIndex = 0;
-    int runLength = 0;
-
-    /*
-     * i == BOARD_SIZE 時視為額外的 EMPTY，
-     * 用來結束尾端黑段。
-     */
-    for (int i = 0; i <= BOARD_SIZE; i++) {
-        CellState state =
-            i < BOARD_SIZE ? line[i] : EMPTY;
-
-        if (state != BLACK && state != EMPTY) {
-            return false;
-        }
-
-        if (state == BLACK) {
-            runLength++;
-        }
-        else if (runLength > 0) {
-            if (clueIndex >= clue->count) {
-                return false;
-            }
-
-            if (clue->clue[clueIndex] != runLength) {
-                return false;
-            }
-
-            clueIndex++;
-            runLength = 0;
-        }
-    }
-
-    return clueIndex == clue->count;
-}
-
-bool ValidateSolvedPuzzle(const Puzzle *puzzle) {
-    
-    if (puzzle == NULL) {
-        return false;
-    }
-
-    CellState line[BOARD_SIZE];
-
-    for (int row = 0; row < BOARD_SIZE; row++) {
-        CopyRowToLine(
-            puzzle,
-            row,
-            line);
-
-        if (!ValidateSolvedLine(
-                line,
-                &puzzle->rowClues[row])) {
-            return false;
-        }
-    }
-
-    for (int col = 0; col < BOARD_SIZE; col++) {
-        CopyColToLine(
-            puzzle,
-            col,
-            line);
-
-        if (!ValidateSolvedLine(
-                line,
-                &puzzle->colClues[col])) {
-            return false;
-        }
-    }
-
-    return true;
-}
-
-bool WritePuzzleAnswer(
-    const char *fileName,
-    const Puzzle *puzzle,
-    int puzzleNumber)
-{
-    FILE *out = fopen(fileName, "w");
-
-    if (out == NULL) {
-        return false;
-    }
-
-    fprintf(out, "$%d\n", puzzleNumber);
-
-    for (int row = 0; row < BOARD_SIZE; row++) {
-        for (int col = 0; col < BOARD_SIZE; col++) {
-            CellState state =
-                puzzle->board[row][col];
-
-            if (state == EMPTY) {
-                fputc('0', out);
-            }
-            else if (state == BLACK) {
-                fputc('1', out);
-            }
-            else {
-                fputc('?', out);
-            }
-
-            if (col + 1 < BOARD_SIZE) {
-                fputc('\t', out);
-            }
-        }
-
-        fputc('\n', out);
-    }
-
-    bool succeeded = !ferror(out);
-
-    if (fclose(out) != 0) {
-        succeeded = false;
-    }
-
-    return succeeded;
-}
-
-// ------------------------- [[ line solving ]] -------------------------
-
-#define MEMO_UNVISITED -1
-#define MEMO_FALSE 0
-#define MEMO_TRUE 1
-
-typedef struct {
-    bool feasible; // has answer or not
-    CellState cells[BOARD_SIZE]; // what it looks
-
-    /*
-     * 與目前 line 相容的合法 pattern 數量。
-     */
-    uint32_t candidateCount;
-} LineResult;
-
-typedef enum {
-    SELECT_CELL_OK,
-    SELECT_CELL_SOLVED,
-    SELECT_CELL_CONTRADICTION
-} SelectCellStatus;
+// ------------ [[ line solving ]] ------------
 
 // u or 0 >> 0
 static bool CanBeEmpty(
@@ -1784,6 +1859,7 @@ LineResult SolveLine(
 
     for (int i = 0; i < BOARD_SIZE; i++) {
         result.cells[i] = UNKNOWN;
+        result.blackCandidateCount[i] = 0;
     }
 
     if (line == NULL || clue == NULL) {
@@ -1957,6 +2033,326 @@ LineResult SolveLine(
 //     return cached;
 // }
 
+static bool GetLineCandidateStats(
+    const CellState line[BOARD_SIZE],
+    const Clue *clue,
+    LineCandidateStats *stats)
+{
+    if (line == NULL ||
+        clue == NULL ||
+        stats == NULL) {
+        return false;
+    }
+
+    memset(stats, 0, sizeof(*stats));
+
+    LinePattern knownBlack;
+    LinePattern knownEmpty;
+
+    if (!BuildKnownMasks(
+            line,
+            &knownBlack,
+            &knownEmpty)) {
+        return false;
+    }
+
+    PatternHandle handle;
+
+    if (!AcquirePatternSet(clue, &handle)) {
+        return false;
+    }
+
+    const PatternSet *set = handle.set;
+
+    for (size_t patternIndex = 0;
+         patternIndex < set->patternCount;
+         patternIndex++) {
+
+        LinePattern pattern =
+            set->patterns[patternIndex];
+
+        /*
+         * 不能讓已知 EMPTY 變成 BLACK。
+         */
+        if ((pattern & knownEmpty) != 0) {
+            continue;
+        }
+
+        /*
+         * 必須包含所有已知 BLACK。
+         */
+        if ((pattern & knownBlack) != knownBlack) {
+            continue;
+        }
+
+        stats->validCount++;
+
+        /*
+         * 只走 pattern 中為 1 的位置。
+         */
+        LinePattern blackBits = pattern;
+
+        while (blackBits != 0) {
+            int position;
+
+#if defined(__GNUC__) || defined(__clang__)
+            position =
+                __builtin_ctz((unsigned int)blackBits);
+#else
+            position = 0;
+
+            while ((blackBits &
+                    (UINT32_C(1) << position)) == 0) {
+                position++;
+            }
+#endif
+
+            stats->blackCount[position]++;
+
+            /*
+             * 清除最低的 1 bit。
+             */
+            blackBits &= blackBits - 1;
+        }
+    }
+
+    ReleasePatternSet(&handle);
+
+    return stats->validCount > 0;
+}
+
+static SelectCellStatus SelectUnknownCellMRVBalanced(
+    const Puzzle *puzzle,
+    int *selectedRow,
+    int *selectedCol,
+    CellState *preferredState)
+{
+    if (puzzle == NULL ||
+        selectedRow == NULL ||
+        selectedCol == NULL ||
+        preferredState == NULL) {
+        return SELECT_CELL_CONTRADICTION;
+    }
+
+    BestLineType bestLineType = BEST_LINE_NONE;
+    int bestLineIndex = -1;
+
+    uint32_t bestCandidateCount = UINT32_MAX;
+
+    CellState line[BOARD_SIZE];
+
+    /*
+     * 第一階段：找候選數最少的 row。
+     */
+    for (int row = 0; row < BOARD_SIZE; row++) {
+        CopyRowToLine(puzzle, row, line);
+
+        bool hasUnknown = false;
+
+        for (int col = 0; col < BOARD_SIZE; col++) {
+            if (line[col] == UNKNOWN) {
+                hasUnknown = true;
+                break;
+            }
+        }
+
+        if (!hasUnknown) {
+            continue;
+        }
+
+        LineResult result = SolveLine(
+            line,
+            &puzzle->rowClues[row]);
+
+        if (!result.feasible ||
+            result.candidateCount == 0) {
+            return SELECT_CELL_CONTRADICTION;
+        }
+
+        if (result.candidateCount <
+            bestCandidateCount) {
+
+            bestCandidateCount =
+                result.candidateCount;
+
+            bestLineType = BEST_LINE_ROW;
+            bestLineIndex = row;
+        }
+    }
+
+    /*
+     * 第一階段：找候選數最少的 column。
+     */
+    for (int col = 0; col < BOARD_SIZE; col++) {
+        CopyColToLine(puzzle, col, line);
+
+        bool hasUnknown = false;
+
+        for (int row = 0; row < BOARD_SIZE; row++) {
+            if (line[row] == UNKNOWN) {
+                hasUnknown = true;
+                break;
+            }
+        }
+
+        if (!hasUnknown) {
+            continue;
+        }
+
+        LineResult result = SolveLine(
+            line,
+            &puzzle->colClues[col]);
+
+        if (!result.feasible ||
+            result.candidateCount == 0) {
+            return SELECT_CELL_CONTRADICTION;
+        }
+
+        if (result.candidateCount <
+            bestCandidateCount) {
+
+            bestCandidateCount =
+                result.candidateCount;
+
+            bestLineType = BEST_LINE_COL;
+            bestLineIndex = col;
+        }
+    }
+
+    /*
+     * 找不到含 UNKNOWN 的線，代表棋盤已填滿。
+     */
+    if (bestLineType == BEST_LINE_NONE) {
+        return SELECT_CELL_SOLVED;
+    }
+
+    /*
+     * 取出剛才選中的線。
+     */
+    const Clue *bestClue = NULL;
+
+    if (bestLineType == BEST_LINE_ROW) {
+        CopyRowToLine(
+            puzzle,
+            bestLineIndex,
+            line);
+
+        bestClue =
+            &puzzle->rowClues[bestLineIndex];
+    }
+    else {
+        CopyColToLine(
+            puzzle,
+            bestLineIndex,
+            line);
+
+        bestClue =
+            &puzzle->colClues[bestLineIndex];
+    }
+
+    /*
+     * 第二階段：
+     * 統計這條線每一格在合法 patterns 中為 BLACK 的次數。
+     */
+    LineCandidateStats candidateStats;
+
+    if (!GetLineCandidateStats(
+            line,
+            bestClue,
+            &candidateStats)) {
+        return SELECT_CELL_CONTRADICTION;
+    }
+
+    uint32_t bestDifference = UINT32_MAX;
+    int bestPosition = -1;
+    CellState bestPreferredState = BLACK;
+
+    for (int position = 0;
+         position < BOARD_SIZE;
+         position++) {
+
+        if (line[position] != UNKNOWN) {
+            continue;
+        }
+
+        uint32_t blackCount =
+            candidateStats.blackCount[position];
+
+        uint32_t emptyCount =
+            candidateStats.validCount -
+            blackCount;
+
+        /*
+         * 理論上 UNKNOWN 格的兩種狀態都應該可行。
+         *
+         * 若其中一方是 0，表示 SolveLine 應已把該格確定，
+         * 這裡先略過，避免產生極端分支。
+         */
+        if (blackCount == 0 || emptyCount == 0) {
+            continue;
+        }
+
+        /*
+         * 差值越小，BLACK／EMPTY 分支越接近 50/50。
+         */
+        uint32_t difference =
+            blackCount > emptyCount
+                ? blackCount - emptyCount
+                : emptyCount - blackCount;
+
+        if (difference < bestDifference) {
+            bestDifference = difference;
+            bestPosition = position;
+
+            /*
+             * 先試較常見的狀態，目標是較快找到一個解。
+             */
+            bestPreferredState =
+                blackCount >= emptyCount
+                    ? BLACK
+                    : EMPTY;
+        }
+    }
+
+    /*
+     * 正常情況下應找到一個可以分支的 UNKNOWN。
+     *
+     * 若因數值不一致沒有找到，退回選第一個 UNKNOWN。
+     */
+    if (bestPosition < 0) {
+        for (int position = 0;
+             position < BOARD_SIZE;
+             position++) {
+
+            if (line[position] == UNKNOWN) {
+                bestPosition = position;
+                bestPreferredState = BLACK;
+                break;
+            }
+        }
+    }
+
+    if (bestPosition < 0) {
+        return SELECT_CELL_CONTRADICTION;
+    }
+
+    /*
+     * 將線內位置轉成棋盤座標。
+     */
+    if (bestLineType == BEST_LINE_ROW) {
+        *selectedRow = bestLineIndex;
+        *selectedCol = bestPosition;
+    }
+    else {
+        *selectedRow = bestPosition;
+        *selectedCol = bestLineIndex;
+    }
+
+    *preferredState = bestPreferredState;
+
+    return SELECT_CELL_OK;
+}
+
 static SelectCellStatus SelectUnknownCellMRV(
     const Puzzle *puzzle,
     int *selectedRow,
@@ -2086,9 +2482,7 @@ static SelectCellStatus SelectUnknownCellMRV(
     return SELECT_CELL_OK;
 }
 
-// ------------------------- [[ propagation ]] -------------------------
-
-#define LINE_TASK_COUNT (BOARD_SIZE * 2)
+// ------------ [[ propagation ]] ------------
 
 static int RowTask(int row) {
     return row;
@@ -2109,25 +2503,6 @@ static int TaskIndex(int task) {
 
     return task - BOARD_SIZE;
 }
-
-typedef enum {
-    PROPAGATION_CONTRADICTION, // at least one line no ans
-    PROPAGATION_STABLE, // cant get new info but still got unknown
-    PROPAGATION_SOLVED // all cells are solved
-} PropagationStatus;
-
-typedef struct {
-    int tasks[LINE_TASK_COUNT];
-    int head;
-    int tail;
-    int count;
-
-    /*
-     * queued[task] 表示該工作目前是否已在佇列中，
-     * 避免同一條線重複加入。
-     */
-    bool queued[LINE_TASK_COUNT];
-} LineQueue; // circular queue
 
 static void InitLineQueue(LineQueue *queue) {
 
@@ -2430,14 +2805,7 @@ PropagationStatus PropagateFromChangedLines(
     return PropagateQueue(puzzle, &queue);
 }
 
-// ------------------------- [[ fully probing ]] -------------------------
-
-typedef enum {
-    PROBE_CONTRADICTION, // no ans
-    PROBE_NO_CHANGE, // no new info
-    PROBE_CHANGED, // updated
-    PROBE_SOLVED // solved
-} ProbeStatus;
+// ------------ [[ fully probing ]] ------------
 
 static ProbeStatus ProbeCell(
     Puzzle *puzzle,
@@ -2659,20 +3027,7 @@ PropagationStatus FullyProbe(Puzzle *puzzle)
     }
 }
 
-// ------------------------- [[ backtracking ]] -------------------------
-
-typedef enum {
-    BACKTRACK_SOLVED,
-    BACKTRACK_NO_SOLUTION,
-    BACKTRACK_ERROR
-} BacktrackingStatus;
-
-typedef struct {
-    unsigned long long nodes;
-    unsigned long long branches;
-    unsigned long long contradictions;
-    int maxDepth;
-} BacktrackingStats;
+// ------------ [[ backtracking ]] ------------
 
 static bool SelectUnknownCell(
     const Puzzle *puzzle,
@@ -2728,12 +3083,14 @@ static BacktrackingStatus BacktrackRecursive(
 
     int row;
     int col;
+    CellState preferredState;
 
     SelectCellStatus selectStatus =
-        SelectUnknownCellMRV(
+        SelectUnknownCellMRVBalanced(
             puzzle,
             &row,
-            &col);
+            &col,
+            &preferredState);
 
     if (selectStatus == SELECT_CELL_SOLVED) {
         return ValidateSolvedPuzzle(puzzle)
@@ -2752,117 +3109,110 @@ static BacktrackingStatus BacktrackRecursive(
     }
 
     /*
-     * 保存分支前的固定點盤面。
-     */
+    * preferredState 是選格函式建議先嘗試的狀態。
+    */
+    CellState branchStates[2] = {
+        preferredState,
+        preferredState == BLACK
+            ? EMPTY
+            : BLACK
+    };
+
+
+    /*
+    * 保存目前已傳播至固定點的棋盤。
+    */
     Puzzle backup = *puzzle;
 
-    /*
-     * 分支一：BLACK。
-     */
-    if (stats != NULL) {
-        stats->branches++;
-    }
+    for (int branchIndex = 0;
+        branchIndex < 2;
+        branchIndex++) {
 
-    puzzle->board[row][col] = BLACK;
+        /*
+        * 每個分支都必須從相同的父節點狀態開始。
+        */
+        *puzzle = backup;
 
-    PropagationStatus blackPropagation =
-        PropagateFromCell(
-            puzzle,
-            row,
-            col);
-
-    if (blackPropagation ==
-        PROPAGATION_SOLVED) {
-
-        if (ValidateSolvedPuzzle(puzzle)) {
-            return BACKTRACK_SOLVED;
+        if (stats != NULL) {
+            stats->branches++;
         }
-    }
-    else if (blackPropagation ==
-             PROPAGATION_STABLE) {
 
-        BacktrackingStatus blackResult =
+        puzzle->board[row][col] =
+            branchStates[branchIndex];
+
+        /*
+        * 父盤面已在固定點，且只改了一格，
+        * 因此使用局部傳播。
+        */
+        PropagationStatus propagationStatus =
+            PropagateFromCell(
+                puzzle,
+                row,
+                col);
+
+        if (propagationStatus ==
+            PROPAGATION_CONTRADICTION) {
+
+            if (stats != NULL) {
+                stats->contradictions++;
+            }
+
+            continue;
+        }
+
+        if (propagationStatus ==
+            PROPAGATION_SOLVED) {
+
+            if (ValidateSolvedPuzzle(puzzle)) {
+                return BACKTRACK_SOLVED;
+            }
+
+            /*
+            * 填滿但不符合 clues，視為分支失敗。
+            */
+            if (stats != NULL) {
+                stats->contradictions++;
+            }
+
+            continue;
+        }
+
+        /*
+        * 傳播到固定點但尚未完成，繼續遞迴。
+        */
+        BacktrackingStatus recursiveStatus =
             BacktrackRecursive(
                 puzzle,
                 stats,
                 depth + 1);
 
-        if (blackResult ==
+        if (recursiveStatus ==
             BACKTRACK_SOLVED) {
             return BACKTRACK_SOLVED;
         }
 
-        if (blackResult ==
+        if (recursiveStatus ==
             BACKTRACK_ERROR) {
+
             *puzzle = backup;
             return BACKTRACK_ERROR;
         }
-    }
-    else {
-        if (stats != NULL) {
-            stats->contradictions++;
-        }
-    }
 
-    /*
-     * 還原並嘗試 EMPTY。
-     */
-    *puzzle = backup;
-
-    if (stats != NULL) {
-        stats->branches++;
-    }
-
-    puzzle->board[row][col] = EMPTY;
-
-    PropagationStatus emptyPropagation =
-        PropagateFromCell(
-            puzzle,
-            row,
-            col);
-
-    if (emptyPropagation ==
-        PROPAGATION_SOLVED) {
-
-        if (ValidateSolvedPuzzle(puzzle)) {
-            return BACKTRACK_SOLVED;
-        }
-    }
-    else if (emptyPropagation ==
-             PROPAGATION_STABLE) {
-
-        BacktrackingStatus emptyResult =
-            BacktrackRecursive(
-                puzzle,
-                stats,
-                depth + 1);
-
-        if (emptyResult ==
-            BACKTRACK_SOLVED) {
-            return BACKTRACK_SOLVED;
-        }
-
-        if (emptyResult ==
-            BACKTRACK_ERROR) {
-            *puzzle = backup;
-            return BACKTRACK_ERROR;
-        }
-    }
-    else {
-        if (stats != NULL) {
-            stats->contradictions++;
-        }
+        /*
+        * BACKTRACK_NO_SOLUTION：
+        * 進入下一個 branch；迴圈開頭會自動還原 backup。
+        */
     }
 
     /*
-     * 兩個分支都無解。
-     */
+    * 兩個分支都失敗，還原父節點狀態。
+    */
 
     if (SHOULD_PRINT_STEPS) {
-        printf("Depth %d: Both branches have no solution, backtrack\n", depth);
+        printf("Depth %d: Both branches have no solution, backtracking...\n", depth);
     }
-    
     *puzzle = backup;
+
     return BACKTRACK_NO_SOLUTION;
 }
 
@@ -2920,7 +3270,7 @@ BacktrackingStatus SolveWithBacktracking(
     return result;
 }
 
-// ------------------------- [[ testing ]] -------------------------
+// ------------ [[ testing ]] ------------
 
 static void FillLine(
     CellState line[BOARD_SIZE],
@@ -3543,13 +3893,13 @@ int main(void) {
 
     clock_t totalStart = clock();
 
-    int puzzleCount = PUZZLE_COUNT;
+    int puzzleCount = 287;
 
     int solvedCount = 0;
     int noSolutionCount = 0;
     int errorCount = 0;
 
-    for (int puzzleNum = 1; puzzleNum <= puzzleCount; puzzleNum++) {
+    for (int puzzleNum = 287; puzzleNum <= puzzleCount; puzzleNum++) {
 
         printf("Puzzle %4d ", puzzleNum);
 
