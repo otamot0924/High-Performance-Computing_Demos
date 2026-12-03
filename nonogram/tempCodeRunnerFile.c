@@ -1,2 +1,1 @@
-
-    unsigned long long solveLineCalls;
+blackResult

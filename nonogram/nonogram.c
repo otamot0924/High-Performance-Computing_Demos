@@ -1242,130 +1242,130 @@ void ShowExeTime(clock_t start, clock_t end) {
     printf("%6.3f s\n", exeTime);
 }
 
-// bool ValidateSolvedLine(
-//     const CellState line[BOARD_SIZE],
-//     const Clue *clue)
-// {
-//     if (line == NULL || clue == NULL) {
-//         return false;
-//     }
+bool ValidateSolvedLine(
+    const CellState line[BOARD_SIZE],
+    const Clue *clue)
+{
+    if (line == NULL || clue == NULL) {
+        return false;
+    }
 
-//     int clueIndex = 0;
-//     int runLength = 0;
+    int clueIndex = 0;
+    int runLength = 0;
 
-//     /*
-//      * i == BOARD_SIZE 時視為額外的 EMPTY，
-//      * 用來結束尾端黑段。
-//      */
-//     for (int i = 0; i <= BOARD_SIZE; i++) {
-//         CellState state =
-//             i < BOARD_SIZE ? line[i] : EMPTY;
+    /*
+     * i == BOARD_SIZE 時視為額外的 EMPTY，
+     * 用來結束尾端黑段。
+     */
+    for (int i = 0; i <= BOARD_SIZE; i++) {
+        CellState state =
+            i < BOARD_SIZE ? line[i] : EMPTY;
 
-//         if (state != BLACK && state != EMPTY) {
-//             return false;
-//         }
+        if (state != BLACK && state != EMPTY) {
+            return false;
+        }
 
-//         if (state == BLACK) {
-//             runLength++;
-//         }
-//         else if (runLength > 0) {
-//             if (clueIndex >= clue->count) {
-//                 return false;
-//             }
+        if (state == BLACK) {
+            runLength++;
+        }
+        else if (runLength > 0) {
+            if (clueIndex >= clue->count) {
+                return false;
+            }
 
-//             if (clue->clue[clueIndex] != runLength) {
-//                 return false;
-//             }
+            if (clue->clue[clueIndex] != runLength) {
+                return false;
+            }
 
-//             clueIndex++;
-//             runLength = 0;
-//         }
-//     }
+            clueIndex++;
+            runLength = 0;
+        }
+    }
 
-//     return clueIndex == clue->count;
-// }
+    return clueIndex == clue->count;
+}
 
-// bool ValidateSolvedPuzzle(const Puzzle *puzzle) {
+bool ValidateSolvedPuzzle(const Puzzle *puzzle) {
     
-//     if (puzzle == NULL) {
-//         return false;
-//     }
+    if (puzzle == NULL) {
+        return false;
+    }
 
-//     CellState line[BOARD_SIZE];
+    CellState line[BOARD_SIZE];
 
-//     for (int row = 0; row < BOARD_SIZE; row++) {
-//         CopyRowToLine(
-//             puzzle,
-//             row,
-//             line);
+    for (int row = 0; row < BOARD_SIZE; row++) {
+        CopyRowToLine(
+            puzzle,
+            row,
+            line);
 
-//         if (!ValidateSolvedLine(
-//                 line,
-//                 &puzzle->rowClues[row])) {
-//             return false;
-//         }
-//     }
+        if (!ValidateSolvedLine(
+                line,
+                &puzzle->rowClues[row])) {
+            return false;
+        }
+    }
 
-//     for (int col = 0; col < BOARD_SIZE; col++) {
-//         CopyColToLine(
-//             puzzle,
-//             col,
-//             line);
+    for (int col = 0; col < BOARD_SIZE; col++) {
+        CopyColToLine(
+            puzzle,
+            col,
+            line);
 
-//         if (!ValidateSolvedLine(
-//                 line,
-//                 &puzzle->colClues[col])) {
-//             return false;
-//         }
-//     }
+        if (!ValidateSolvedLine(
+                line,
+                &puzzle->colClues[col])) {
+            return false;
+        }
+    }
 
-//     return true;
-// }
+    return true;
+}
 
-// bool WritePuzzleAnswer(
-//     const char *fileName,
-//     const Puzzle *puzzle,
-//     int puzzleNumber)
-// {
-//     FILE *out = fopen(fileName, "w");
+bool WritePuzzleAnswer(
+    const char *fileName,
+    const Puzzle *puzzle,
+    int puzzleNumber)
+{
+    FILE *out = fopen(fileName, "w");
 
-//     if (out == NULL) {
-//         return false;
-//     }
+    if (out == NULL) {
+        return false;
+    }
 
-//     fprintf(out, "$%d\n", puzzleNumber);
+    fprintf(out, "$%d\n", puzzleNumber);
 
-//     for (int row = 0; row < BOARD_SIZE; row++) {
-//         for (int col = 0; col < BOARD_SIZE; col++) {
-//             CellState state =
-//                 puzzle->board[row][col];
+    for (int row = 0; row < BOARD_SIZE; row++) {
+        for (int col = 0; col < BOARD_SIZE; col++) {
+            CellState state =
+                puzzle->board[row][col];
 
-//             if (state == EMPTY) {
-//                 fputc('0', out);
-//             }
-//             else if (state == BLACK) {
-//                 fputc('1', out);
-//             }
-//             else {
-//                 fputc('?', out);
-//             }
+            if (state == EMPTY) {
+                fputc('0', out);
+            }
+            else if (state == BLACK) {
+                fputc('1', out);
+            }
+            else {
+                fputc('?', out);
+            }
 
-//             if (col + 1 < BOARD_SIZE) {
-//                 fputc('\t', out);
-//             }
-//         }
+            if (col + 1 < BOARD_SIZE) {
+                fputc('\t', out);
+            }
+        }
 
-//         fputc('\n', out);
-//     }
+        fputc('\n', out);
+    }
 
-//     bool succeeded = !ferror(out);
+    bool succeeded = !ferror(out);
 
-//     if (fclose(out) != 0) {
-//         succeeded = false;
-//     }
+    if (fclose(out) != 0) {
+        succeeded = false;
+    }
 
-//     return succeeded;
-// }
+    return succeeded;
+}
 
 // ------------------------- [[ line solving ]] -------------------------
 
@@ -2572,65 +2572,33 @@ static BacktrackingStatus BacktrackRecursive(
     }
 
     /*
-     * 每個搜尋節點都先執行：
-     *
-     * Propagation + Fully Probing
-     *
-     * FullyProbe() 本身已經會先呼叫 Propagate()。
+     * 正常情況下，若沒有 UNKNOWN，
+     * 上一層 PropagateFromCell() 應回報 SOLVED。
+     * 這裡再檢查一次以提高安全性。
      */
-    PropagationStatus status = FullyProbe(puzzle);
-
-    if (status == PROPAGATION_CONTRADICTION) {
-        if (stats != NULL) {
-            stats->contradictions++;
-        }
-
-        return BACKTRACK_NO_SOLUTION;
-    }
-
-    if (status == PROPAGATION_SOLVED) {
-        return BACKTRACK_SOLVED;
-    }
-
-    /*
-     * 到這裡表示 FullyProbe() 已到達固定點，
-     * 但棋盤仍然有 UNKNOWN。
-     */
-    if (SHOULD_PRINT_STEPS) {
-        printf("Depth %d: FullyProbe() reached fixed point\n", depth);
+    if (IsPuzzleSolved(puzzle)) {
+        return ValidateSolvedPuzzle(puzzle)
+            ? BACKTRACK_SOLVED
+            : BACKTRACK_NO_SOLUTION;
     }
 
     int row;
     int col;
 
-    if (!SelectUnknownCell(puzzle, &row, &col)) {
-        /*
-         * 理論上不應發生。
-         *
-         * 如果沒有 UNKNOWN，FullyProbe() 應該已經回傳
-         * PROPAGATION_SOLVED。
-         */
-        return BACKTRACK_ERROR;
+    if (!SelectUnknownCell(
+            puzzle,
+            &row,
+            &col)) {
+        return BACKTRACK_NO_SOLUTION;
     }
 
     /*
-     * 保存 FullyProbe() 之後的棋盤狀態。
-     *
-     * 只需要備份 board，因為 clues 在搜尋過程中不會改變。
-     *
-     * 使用 heap 而不是在每層遞迴宣告大型區域陣列，
-     * 可避免深層搜尋消耗過多 stack。
+     * 保存分支前的固定點盤面。
      */
-    CellState *backup = malloc(sizeof(puzzle->board));
-
-    if (backup == NULL) {
-        return BACKTRACK_ERROR;
-    }
-
-    memcpy(backup, puzzle->board, sizeof(puzzle->board));
+    Puzzle backup = *puzzle;
 
     /*
-     * 分支一：假設該格為 BLACK。
+     * 分支一：BLACK。
      */
     if (stats != NULL) {
         stats->branches++;
@@ -2638,72 +2606,104 @@ static BacktrackingStatus BacktrackRecursive(
 
     puzzle->board[row][col] = BLACK;
 
-    BacktrackingStatus blackResult =
-        BacktrackRecursive(puzzle, stats, depth + 1);
+    PropagationStatus blackPropagation =
+        PropagateFromCell(
+            puzzle,
+            row,
+            col);
 
-    if (blackResult == BACKTRACK_SOLVED) {
-        /*
-         * puzzle 此時已經包含完整答案，不要還原。
-         */
+    if (blackPropagation ==
+        PROPAGATION_SOLVED) {
 
-        if (SHOULD_PRINT_STEPS) {
-            printf("Depth %d: Found solution\n", depth);
+        if (ValidateSolvedPuzzle(puzzle)) {
+            return BACKTRACK_SOLVED;
+        }
+    }
+    else if (blackPropagation ==
+             PROPAGATION_STABLE) {
+
+        BacktrackingStatus blackResult =
+            BacktrackRecursive(
+                puzzle,
+                stats,
+                depth + 1);
+
+        if (blackResult ==
+            BACKTRACK_SOLVED) {
+            return BACKTRACK_SOLVED;
         }
 
-        free(backup);
-        return BACKTRACK_SOLVED;
+        if (blackResult ==
+            BACKTRACK_ERROR) {
+            *puzzle = backup;
+            return BACKTRACK_ERROR;
+        }
     }
-
-    if (blackResult == BACKTRACK_ERROR) {
-        memcpy(puzzle->board, backup, sizeof(puzzle->board));
-        free(backup);
-        return BACKTRACK_ERROR;
+    else {
+        if (stats != NULL) {
+            stats->contradictions++;
+        }
     }
 
     /*
-     * BLACK 分支無解，還原到分支前的狀態。
+     * 還原並嘗試 EMPTY。
      */
-    if (SHOULD_PRINT_STEPS) {
-        printf("Depth %d: BLACK branch has no solution, backtrack\n", depth);
-    }
-    
-    memcpy(puzzle->board, backup, sizeof(puzzle->board));
+    *puzzle = backup;
 
-    /*
-     * 分支二：假設該格為 EMPTY。
-     */
     if (stats != NULL) {
         stats->branches++;
     }
 
     puzzle->board[row][col] = EMPTY;
 
-    BacktrackingStatus emptyResult =
-        BacktrackRecursive(puzzle, stats, depth + 1);
+    PropagationStatus emptyPropagation =
+        PropagateFromCell(
+            puzzle,
+            row,
+            col);
 
-    if (emptyResult == BACKTRACK_SOLVED) {
-        free(backup);
-        return BACKTRACK_SOLVED;
+    if (emptyPropagation ==
+        PROPAGATION_SOLVED) {
+
+        if (ValidateSolvedPuzzle(puzzle)) {
+            return BACKTRACK_SOLVED;
+        }
     }
+    else if (emptyPropagation ==
+             PROPAGATION_STABLE) {
 
-    if (emptyResult == BACKTRACK_ERROR) {
-        memcpy(puzzle->board, backup, sizeof(puzzle->board));
-        free(backup);
-        return BACKTRACK_ERROR;
+        BacktrackingStatus emptyResult =
+            BacktrackRecursive(
+                puzzle,
+                stats,
+                depth + 1);
+
+        if (emptyResult ==
+            BACKTRACK_SOLVED) {
+            return BACKTRACK_SOLVED;
+        }
+
+        if (emptyResult ==
+            BACKTRACK_ERROR) {
+            *puzzle = backup;
+            return BACKTRACK_ERROR;
+        }
+    }
+    else {
+        if (stats != NULL) {
+            stats->contradictions++;
+        }
     }
 
     /*
-     * BLACK 與 EMPTY 都無解。
-     *
-     * 還原棋盤，通知上一層這個節點無解。
+     * 兩個分支都無解。
      */
+
     if (SHOULD_PRINT_STEPS) {
         printf("Depth %d: Both branches have no solution, backtrack\n", depth);
     }
-
-    memcpy(puzzle->board, backup, sizeof(puzzle->board));
-    free(backup);
-
+    
+    *puzzle = backup;
     return BACKTRACK_NO_SOLUTION;
 }
 
@@ -2719,36 +2719,45 @@ BacktrackingStatus SolveWithBacktracking(
         memset(stats, 0, sizeof(*stats));
     }
 
-    /*
-     * 保存呼叫求解器以前的棋盤。
-     */
-    CellState *originalBoard = malloc(sizeof(puzzle->board));
+    Puzzle original = *puzzle;
 
-    if (originalBoard == NULL) {
-        return BACKTRACK_ERROR;
+    /*
+     * 只在搜尋樹根節點執行完整探測。
+     */
+    PropagationStatus propagationStatus =
+        FullyProbe(puzzle);
+
+    if (propagationStatus ==
+        PROPAGATION_CONTRADICTION) {
+
+        *puzzle = original;
+        return BACKTRACK_NO_SOLUTION;
     }
 
-    memcpy(
-        originalBoard,
-        puzzle->board,
-        sizeof(puzzle->board));
+    if (propagationStatus ==
+        PROPAGATION_SOLVED) {
 
+        if (ValidateSolvedPuzzle(puzzle)) {
+            return BACKTRACK_SOLVED;
+        }
+
+        *puzzle = original;
+        return BACKTRACK_NO_SOLUTION;
+    }
+
+    /*
+     * FullyProbe 已到固定點，接著進入純回溯搜尋。
+     */
     BacktrackingStatus result =
-        BacktrackRecursive(puzzle, stats, 0);
+        BacktrackRecursive(
+            puzzle,
+            stats,
+            0);
 
-    /*
-     * 只有成功時才保留求解結果。
-     *
-     * 無解或發生錯誤時，還原輸入棋盤。
-     */
     if (result != BACKTRACK_SOLVED) {
-        memcpy(
-            puzzle->board,
-            originalBoard,
-            sizeof(puzzle->board));
+        *puzzle = original;
     }
 
-    free(originalBoard);
     return result;
 }
 
@@ -3375,13 +3384,13 @@ int main(void) {
 
     clock_t totalStart = clock();
 
-    int puzzleCount = 100;
+    int puzzleCount = 202;
 
     int solvedCount = 0;
     int noSolutionCount = 0;
     int errorCount = 0;
 
-    for (int puzzleNum = 1; puzzleNum <= puzzleCount; puzzleNum++) {
+    for (int puzzleNum = 202; puzzleNum <= puzzleCount; puzzleNum++) {
 
         printf("Puzzle %4d ", puzzleNum);
 
@@ -3478,6 +3487,14 @@ int main(void) {
             performanceStats.propagateCalls,
             performanceStats.probeCellCalls,
             performanceStats.fullyProbeCalls);
+
+        printf(
+            "Backtracking: nodes=%llu, branches=%llu, "
+            "contradictions=%llu, maxDepth=%d\n",
+            stats.nodes,
+            stats.branches,
+            stats.contradictions,
+            stats.maxDepth);
     
         free(puzzle);
 
