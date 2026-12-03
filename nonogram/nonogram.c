@@ -1376,7 +1376,18 @@ bool WritePuzzleAnswer(
 typedef struct {
     bool feasible; // has answer or not
     CellState cells[BOARD_SIZE]; // what it looks
+
+    /*
+     * 與目前 line 相容的合法 pattern 數量。
+     */
+    uint32_t candidateCount;
 } LineResult;
+
+typedef enum {
+    SELECT_CELL_OK,
+    SELECT_CELL_SOLVED,
+    SELECT_CELL_CONTRADICTION
+} SelectCellStatus;
 
 // u or 0 >> 0
 static bool CanBeEmpty(
@@ -1769,6 +1780,7 @@ LineResult SolveLine(
     LineResult result;
 
     result.feasible = false;
+    result.candidateCount = 0;
 
     for (int i = 0; i < BOARD_SIZE; i++) {
         result.cells[i] = UNKNOWN;
@@ -1900,6 +1912,7 @@ LineResult SolveLine(
     }
 
     result.feasible = true;
+    result.candidateCount = validCount;
 
     for (int i = 0; i < BOARD_SIZE; i++) {
         LinePattern bit =
@@ -1943,6 +1956,135 @@ LineResult SolveLine(
 
 //     return cached;
 // }
+
+static SelectCellStatus SelectUnknownCellMRV(
+    const Puzzle *puzzle,
+    int *selectedRow,
+    int *selectedCol)
+{
+    if (puzzle == NULL ||
+        selectedRow == NULL ||
+        selectedCol == NULL) {
+        return SELECT_CELL_CONTRADICTION;
+    }
+
+    uint32_t rowCandidates[BOARD_SIZE];
+    uint32_t colCandidates[BOARD_SIZE];
+
+    bool rowHasUnknown[BOARD_SIZE] = {false};
+    bool colHasUnknown[BOARD_SIZE] = {false};
+
+    bool hasAnyUnknown = false;
+
+    CellState line[BOARD_SIZE];
+
+    /*
+     * 計算每條 row 的候選數。
+     */
+    for (int row = 0; row < BOARD_SIZE; row++) {
+        CopyRowToLine(puzzle, row, line);
+
+        for (int col = 0; col < BOARD_SIZE; col++) {
+            if (line[col] == UNKNOWN) {
+                rowHasUnknown[row] = true;
+                hasAnyUnknown = true;
+                break;
+            }
+        }
+
+        if (!rowHasUnknown[row]) {
+            rowCandidates[row] = 1;
+            continue;
+        }
+
+        LineResult result = SolveLine(
+            line,
+            &puzzle->rowClues[row]);
+
+        if (!result.feasible ||
+            result.candidateCount == 0) {
+            return SELECT_CELL_CONTRADICTION;
+        }
+
+        rowCandidates[row] =
+            result.candidateCount;
+    }
+
+    /*
+     * 計算每條 column 的候選數。
+     */
+    for (int col = 0; col < BOARD_SIZE; col++) {
+        CopyColToLine(puzzle, col, line);
+
+        for (int row = 0; row < BOARD_SIZE; row++) {
+            if (line[row] == UNKNOWN) {
+                colHasUnknown[col] = true;
+                break;
+            }
+        }
+
+        if (!colHasUnknown[col]) {
+            colCandidates[col] = 1;
+            continue;
+        }
+
+        LineResult result = SolveLine(
+            line,
+            &puzzle->colClues[col]);
+
+        if (!result.feasible ||
+            result.candidateCount == 0) {
+            return SELECT_CELL_CONTRADICTION;
+        }
+
+        colCandidates[col] =
+            result.candidateCount;
+    }
+
+    if (!hasAnyUnknown) {
+        return SELECT_CELL_SOLVED;
+    }
+
+    /*
+     * 選擇 row 與 column 候選數乘積最小的未知格。
+     *
+     * 使用 uint64_t，避免乘法溢位。
+     */
+    uint64_t bestScore = UINT64_MAX;
+    int bestRow = -1;
+    int bestCol = -1;
+
+    for (int row = 0; row < BOARD_SIZE; row++) {
+        if (!rowHasUnknown[row]) {
+            continue;
+        }
+
+        for (int col = 0; col < BOARD_SIZE; col++) {
+            if (puzzle->board[row][col] != UNKNOWN) {
+                continue;
+            }
+
+            uint64_t score =
+                (uint64_t)rowCandidates[row] *
+                (uint64_t)colCandidates[col];
+
+            if (score < bestScore) {
+                bestScore = score;
+                bestRow = row;
+                bestCol = col;
+            }
+        }
+    }
+
+    if (bestRow < 0 || bestCol < 0) {
+        return SELECT_CELL_CONTRADICTION;
+    }
+
+    *selectedRow = bestRow;
+    *selectedCol = bestCol;
+
+    return SELECT_CELL_OK;
+}
 
 // ------------------------- [[ propagation ]] -------------------------
 
@@ -2223,6 +2365,8 @@ PropagationStatus PropagateFromCell(
     int row,
     int col)
 {
+    performanceStats.propagateCalls++;
+
     if (puzzle == NULL) {
         return PROPAGATION_CONTRADICTION;
     }
@@ -2585,10 +2729,25 @@ static BacktrackingStatus BacktrackRecursive(
     int row;
     int col;
 
-    if (!SelectUnknownCell(
+    SelectCellStatus selectStatus =
+        SelectUnknownCellMRV(
             puzzle,
             &row,
-            &col)) {
+            &col);
+
+    if (selectStatus == SELECT_CELL_SOLVED) {
+        return ValidateSolvedPuzzle(puzzle)
+            ? BACKTRACK_SOLVED
+            : BACKTRACK_NO_SOLUTION;
+    }
+
+    if (selectStatus ==
+        SELECT_CELL_CONTRADICTION) {
+
+        if (stats != NULL) {
+            stats->contradictions++;
+        }
+
         return BACKTRACK_NO_SOLUTION;
     }
 
@@ -3384,13 +3543,13 @@ int main(void) {
 
     clock_t totalStart = clock();
 
-    int puzzleCount = 202;
+    int puzzleCount = PUZZLE_COUNT;
 
     int solvedCount = 0;
     int noSolutionCount = 0;
     int errorCount = 0;
 
-    for (int puzzleNum = 202; puzzleNum <= puzzleCount; puzzleNum++) {
+    for (int puzzleNum = 1; puzzleNum <= puzzleCount; puzzleNum++) {
 
         printf("Puzzle %4d ", puzzleNum);
 
