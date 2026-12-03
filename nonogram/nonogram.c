@@ -16,7 +16,10 @@
 #define MAX_CLUES (BOARD_SIZE + 1) / 2 // 1 1 1 1 ... 1 = 13 * 1s
 #define PUZZLE_COUNT 1000
 
-#define SHOULD_PRINT_STEPS true
+#define FIRST_PUZZLE 287
+#define LAST_PUZZLE 287
+
+#define SHOULD_PRINT_STEPS false
 
 #define FULL_LINE_MASK \
     ((UINT32_C(1) << BOARD_SIZE) - UINT32_C(1))
@@ -201,7 +204,6 @@ typedef struct {
     LinePattern allBlack;
     uint32_t validCount;
 
-    uint32_t blackCount[BOARD_SIZE];
 } LineStateCacheEntry;
 
 typedef struct {
@@ -222,12 +224,6 @@ typedef struct {
      */
     uint32_t candidateCount;
 
-    /*
-     * blackCandidateCount[i]：
-     * 在所有合法候選 patterns 中，
-     * 第 i 格為 BLACK 的 pattern 數量。
-     */
-    uint32_t blackCandidateCount[BOARD_SIZE];
 } LineResult;
 
 typedef struct {
@@ -1859,7 +1855,6 @@ LineResult SolveLine(
 
     for (int i = 0; i < BOARD_SIZE; i++) {
         result.cells[i] = UNKNOWN;
-        result.blackCandidateCount[i] = 0;
     }
 
     if (line == NULL || clue == NULL) {
@@ -2119,238 +2114,6 @@ static bool GetLineCandidateStats(
     ReleasePatternSet(&handle);
 
     return stats->validCount > 0;
-}
-
-static SelectCellStatus SelectUnknownCellMRVBalanced(
-    const Puzzle *puzzle,
-    int *selectedRow,
-    int *selectedCol,
-    CellState *preferredState)
-{
-    if (puzzle == NULL ||
-        selectedRow == NULL ||
-        selectedCol == NULL ||
-        preferredState == NULL) {
-        return SELECT_CELL_CONTRADICTION;
-    }
-
-    BestLineType bestLineType = BEST_LINE_NONE;
-    int bestLineIndex = -1;
-
-    uint32_t bestCandidateCount = UINT32_MAX;
-
-    CellState line[BOARD_SIZE];
-
-    /*
-     * 第一階段：找候選數最少的 row。
-     */
-    for (int row = 0; row < BOARD_SIZE; row++) {
-        CopyRowToLine(puzzle, row, line);
-
-        bool hasUnknown = false;
-
-        for (int col = 0; col < BOARD_SIZE; col++) {
-            if (line[col] == UNKNOWN) {
-                hasUnknown = true;
-                break;
-            }
-        }
-
-        if (!hasUnknown) {
-            continue;
-        }
-
-        LineResult result = SolveLine(
-            line,
-            &puzzle->rowClues[row]);
-
-        if (!result.feasible ||
-            result.candidateCount == 0) {
-            return SELECT_CELL_CONTRADICTION;
-        }
-
-        if (result.candidateCount <
-            bestCandidateCount) {
-
-            bestCandidateCount =
-                result.candidateCount;
-
-            bestLineType = BEST_LINE_ROW;
-            bestLineIndex = row;
-        }
-    }
-
-    /*
-     * 第一階段：找候選數最少的 column。
-     */
-    for (int col = 0; col < BOARD_SIZE; col++) {
-        CopyColToLine(puzzle, col, line);
-
-        bool hasUnknown = false;
-
-        for (int row = 0; row < BOARD_SIZE; row++) {
-            if (line[row] == UNKNOWN) {
-                hasUnknown = true;
-                break;
-            }
-        }
-
-        if (!hasUnknown) {
-            continue;
-        }
-
-        LineResult result = SolveLine(
-            line,
-            &puzzle->colClues[col]);
-
-        if (!result.feasible ||
-            result.candidateCount == 0) {
-            return SELECT_CELL_CONTRADICTION;
-        }
-
-        if (result.candidateCount <
-            bestCandidateCount) {
-
-            bestCandidateCount =
-                result.candidateCount;
-
-            bestLineType = BEST_LINE_COL;
-            bestLineIndex = col;
-        }
-    }
-
-    /*
-     * 找不到含 UNKNOWN 的線，代表棋盤已填滿。
-     */
-    if (bestLineType == BEST_LINE_NONE) {
-        return SELECT_CELL_SOLVED;
-    }
-
-    /*
-     * 取出剛才選中的線。
-     */
-    const Clue *bestClue = NULL;
-
-    if (bestLineType == BEST_LINE_ROW) {
-        CopyRowToLine(
-            puzzle,
-            bestLineIndex,
-            line);
-
-        bestClue =
-            &puzzle->rowClues[bestLineIndex];
-    }
-    else {
-        CopyColToLine(
-            puzzle,
-            bestLineIndex,
-            line);
-
-        bestClue =
-            &puzzle->colClues[bestLineIndex];
-    }
-
-    /*
-     * 第二階段：
-     * 統計這條線每一格在合法 patterns 中為 BLACK 的次數。
-     */
-    LineCandidateStats candidateStats;
-
-    if (!GetLineCandidateStats(
-            line,
-            bestClue,
-            &candidateStats)) {
-        return SELECT_CELL_CONTRADICTION;
-    }
-
-    uint32_t bestDifference = UINT32_MAX;
-    int bestPosition = -1;
-    CellState bestPreferredState = BLACK;
-
-    for (int position = 0;
-         position < BOARD_SIZE;
-         position++) {
-
-        if (line[position] != UNKNOWN) {
-            continue;
-        }
-
-        uint32_t blackCount =
-            candidateStats.blackCount[position];
-
-        uint32_t emptyCount =
-            candidateStats.validCount -
-            blackCount;
-
-        /*
-         * 理論上 UNKNOWN 格的兩種狀態都應該可行。
-         *
-         * 若其中一方是 0，表示 SolveLine 應已把該格確定，
-         * 這裡先略過，避免產生極端分支。
-         */
-        if (blackCount == 0 || emptyCount == 0) {
-            continue;
-        }
-
-        /*
-         * 差值越小，BLACK／EMPTY 分支越接近 50/50。
-         */
-        uint32_t difference =
-            blackCount > emptyCount
-                ? blackCount - emptyCount
-                : emptyCount - blackCount;
-
-        if (difference < bestDifference) {
-            bestDifference = difference;
-            bestPosition = position;
-
-            /*
-             * 先試較常見的狀態，目標是較快找到一個解。
-             */
-            bestPreferredState =
-                blackCount >= emptyCount
-                    ? BLACK
-                    : EMPTY;
-        }
-    }
-
-    /*
-     * 正常情況下應找到一個可以分支的 UNKNOWN。
-     *
-     * 若因數值不一致沒有找到，退回選第一個 UNKNOWN。
-     */
-    if (bestPosition < 0) {
-        for (int position = 0;
-             position < BOARD_SIZE;
-             position++) {
-
-            if (line[position] == UNKNOWN) {
-                bestPosition = position;
-                bestPreferredState = BLACK;
-                break;
-            }
-        }
-    }
-
-    if (bestPosition < 0) {
-        return SELECT_CELL_CONTRADICTION;
-    }
-
-    /*
-     * 將線內位置轉成棋盤座標。
-     */
-    if (bestLineType == BEST_LINE_ROW) {
-        *selectedRow = bestLineIndex;
-        *selectedCol = bestPosition;
-    }
-    else {
-        *selectedRow = bestPosition;
-        *selectedCol = bestLineIndex;
-    }
-
-    *preferredState = bestPreferredState;
-
-    return SELECT_CELL_OK;
 }
 
 static SelectCellStatus SelectUnknownCellMRV(
@@ -3083,14 +2846,12 @@ static BacktrackingStatus BacktrackRecursive(
 
     int row;
     int col;
-    CellState preferredState;
 
     SelectCellStatus selectStatus =
-        SelectUnknownCellMRVBalanced(
+        SelectUnknownCellMRV(
             puzzle,
             &row,
-            &col,
-            &preferredState);
+            &col);
 
     if (selectStatus == SELECT_CELL_SOLVED) {
         return ValidateSolvedPuzzle(puzzle)
@@ -3108,14 +2869,9 @@ static BacktrackingStatus BacktrackRecursive(
         return BACKTRACK_NO_SOLUTION;
     }
 
-    /*
-    * preferredState 是選格函式建議先嘗試的狀態。
-    */
     CellState branchStates[2] = {
-        preferredState,
-        preferredState == BLACK
-            ? EMPTY
-            : BLACK
+        BLACK,
+        EMPTY
     };
 
 
@@ -3893,13 +3649,13 @@ int main(void) {
 
     clock_t totalStart = clock();
 
-    int puzzleCount = 287;
+    int puzzleCount = LAST_PUZZLE - FIRST_PUZZLE + 1;
 
     int solvedCount = 0;
     int noSolutionCount = 0;
     int errorCount = 0;
 
-    for (int puzzleNum = 287; puzzleNum <= puzzleCount; puzzleNum++) {
+    for (int puzzleNum = FIRST_PUZZLE; puzzleNum <= LAST_PUZZLE; puzzleNum++) {
 
         printf("Puzzle %4d ", puzzleNum);
 
