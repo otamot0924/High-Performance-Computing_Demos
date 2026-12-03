@@ -793,6 +793,9 @@ typedef struct {
 } LineStateCache;
 
 static LineStateCache lineStateCache;
+static unsigned long long patternChecks = 0;
+static unsigned long long patternScanCalls = 0;
+static size_t maximumPatternSetSize = 0;
 
 static bool InitializeLineStateCache(void)
 {
@@ -1836,12 +1839,20 @@ LineResult SolveLine(
     #endif
 
     if (!cacheHit) {
+        patternScanCalls++;
+
+        if (set->patternCount > maximumPatternSetSize) {
+            maximumPatternSetSize = set->patternCount;
+        }
+
         /*
          * 快取未命中，掃描該 clue 的所有 patterns。
          */
         for (size_t i = 0;
              i < set->patternCount;
              i++) {
+
+            patternChecks++;
 
             LinePattern pattern =
                 set->patterns[i];
@@ -3516,6 +3527,18 @@ int main(void) {
 
     DestroyLineStateCache();
     DestroyPatternCache();
+
+    printf("\nPattern scan statistics:\n");
+    printf("scan calls       = %llu\n", patternScanCalls);
+    printf("pattern checks   = %llu\n", patternChecks);
+    printf("largest set      = %zu\n", maximumPatternSetSize);
+
+    if (patternScanCalls > 0) {
+        printf(
+            "average checks  = %.2f\n",
+            (double)patternChecks /
+                (double)patternScanCalls);
+    }
 
     // PrintBoard(puzzle);
     // ShowExeTime(start, end);
