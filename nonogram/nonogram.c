@@ -6,12 +6,15 @@
 #include <string.h>
 #include <time.h>
 #include <stdint.h>
+#include <stddef.h>
 
 // ------------------------- [[ defining and init ]] -------------------------
 
 #define BOARD_SIZE 25
 #define MAX_CLUES (BOARD_SIZE + 1) / 2 // 1 1 1 1 ... 1 = 13 * 1s
 #define PUZZLE_COUNT 1000
+
+#define SHOULD_PRINT_STEPS false
 
 typedef struct {
     unsigned long long fixDPCalls;
@@ -753,6 +756,303 @@ static void DestroyPatternCache(void)
         sizeof(patternCache));
 }
 
+
+#define LINE_STATE_CACHE_CAPACITY (UINT32_C(1) << 19)
+#define LINE_STATE_CACHE_MASK (LINE_STATE_CACHE_CAPACITY - 1)
+#define LINE_STATE_CACHE_PROBE_LIMIT 16
+
+#define ENABLE_LINE_STATE_CACHE 1
+
+typedef struct {
+    bool occupied;
+
+    /*
+     * PatternSet 在整個 pattern cache 生命週期內
+     * 位址固定，因此可作為 clue 身分。
+     */
+    const PatternSet *patternSet;
+
+    LinePattern knownBlack;
+    LinePattern knownEmpty;
+
+    /*
+     * 過濾後的結果。
+     */
+    LinePattern anyBlack;
+    LinePattern allBlack;
+    uint32_t validCount;
+} LineStateCacheEntry;
+
+typedef struct {
+    LineStateCacheEntry *entries;
+
+    unsigned long long hits;
+    unsigned long long misses;
+    unsigned long long inserts;
+    unsigned long long replacements;
+} LineStateCache;
+
+static LineStateCache lineStateCache;
+
+static bool InitializeLineStateCache(void)
+{
+    if (lineStateCache.entries != NULL) {
+        return true;
+    }
+
+    lineStateCache.entries = calloc(
+        LINE_STATE_CACHE_CAPACITY,
+        sizeof(*lineStateCache.entries));
+
+    if (lineStateCache.entries == NULL) {
+        return false;
+    }
+
+    lineStateCache.hits = 0;
+    lineStateCache.misses = 0;
+    lineStateCache.inserts = 0;
+    lineStateCache.replacements = 0;
+
+    return true;
+}
+
+static uint64_t MixHash64(uint64_t value)
+{
+    value ^= value >> 30;
+    value *= UINT64_C(0xbf58476d1ce4e5b9);
+
+    value ^= value >> 27;
+    value *= UINT64_C(0x94d049bb133111eb);
+
+    value ^= value >> 31;
+
+    return value;
+}
+
+static uint64_t HashLineState(
+    const PatternSet *patternSet,
+    LinePattern knownBlack,
+    LinePattern knownEmpty)
+{
+    uint64_t hash =
+        MixHash64((uint64_t)(uintptr_t)patternSet);
+
+    hash ^= MixHash64(
+        (uint64_t)knownBlack +
+        UINT64_C(0x9e3779b97f4a7c15));
+
+    hash ^= MixHash64(
+        ((uint64_t)knownEmpty << 1) +
+        UINT64_C(0x517cc1b727220a95));
+
+    return MixHash64(hash);
+}
+
+static bool SameLineStateKey(
+    const LineStateCacheEntry *entry,
+    const PatternSet *patternSet,
+    LinePattern knownBlack,
+    LinePattern knownEmpty)
+{
+    return entry->occupied &&
+           entry->patternSet == patternSet &&
+           entry->knownBlack == knownBlack &&
+           entry->knownEmpty == knownEmpty;
+}
+
+static bool FindLineStateCache(
+    const PatternSet *patternSet,
+    LinePattern knownBlack,
+    LinePattern knownEmpty,
+    LinePattern *anyBlack,
+    LinePattern *allBlack,
+    uint32_t *validCount)
+{
+    if (lineStateCache.entries == NULL) {
+        return false;
+    }
+
+    uint64_t hash = HashLineState(
+        patternSet,
+        knownBlack,
+        knownEmpty);
+
+    size_t startIndex =
+        (size_t)hash & LINE_STATE_CACHE_MASK;
+
+    for (size_t offset = 0;
+         offset < LINE_STATE_CACHE_PROBE_LIMIT;
+         offset++) {
+
+        size_t index =
+            (startIndex + offset) &
+            LINE_STATE_CACHE_MASK;
+
+        const LineStateCacheEntry *entry =
+            &lineStateCache.entries[index];
+
+        /*
+         * 遇到空格代表這個搜尋鏈中沒有該項目。
+         */
+        if (!entry->occupied) {
+            lineStateCache.misses++;
+            return false;
+        }
+
+        if (SameLineStateKey(
+                entry,
+                patternSet,
+                knownBlack,
+                knownEmpty)) {
+
+            *anyBlack = entry->anyBlack;
+            *allBlack = entry->allBlack;
+            *validCount = entry->validCount;
+
+            lineStateCache.hits++;
+            return true;
+        }
+    }
+
+    lineStateCache.misses++;
+    return false;
+}
+
+static void StoreLineStateCache(
+    const PatternSet *patternSet,
+    LinePattern knownBlack,
+    LinePattern knownEmpty,
+    LinePattern anyBlack,
+    LinePattern allBlack,
+    uint32_t validCount)
+{
+    if (lineStateCache.entries == NULL) {
+        return;
+    }
+
+    uint64_t hash = HashLineState(
+        patternSet,
+        knownBlack,
+        knownEmpty);
+
+    size_t startIndex =
+        (size_t)hash & LINE_STATE_CACHE_MASK;
+
+    /*
+     * 優先尋找：
+     * 1. 相同 key
+     * 2. 空的 entry
+     */
+    for (size_t offset = 0;
+         offset < LINE_STATE_CACHE_PROBE_LIMIT;
+         offset++) {
+
+        size_t index =
+            (startIndex + offset) &
+            LINE_STATE_CACHE_MASK;
+
+        LineStateCacheEntry *entry =
+            &lineStateCache.entries[index];
+
+        if (SameLineStateKey(
+                entry,
+                patternSet,
+                knownBlack,
+                knownEmpty)) {
+
+            entry->anyBlack = anyBlack;
+            entry->allBlack = allBlack;
+            entry->validCount = validCount;
+            return;
+        }
+
+        if (!entry->occupied) {
+            entry->occupied = true;
+            entry->patternSet = patternSet;
+            entry->knownBlack = knownBlack;
+            entry->knownEmpty = knownEmpty;
+            entry->anyBlack = anyBlack;
+            entry->allBlack = allBlack;
+            entry->validCount = validCount;
+
+            lineStateCache.inserts++;
+            return;
+        }
+    }
+
+    /*
+     * 附近 8 格都滿了，直接取代起始位置。
+     * 快取資料可以被取代，不影響求解正確性。
+     */
+    LineStateCacheEntry *entry =
+        &lineStateCache.entries[startIndex];
+
+    entry->occupied = true;
+    entry->patternSet = patternSet;
+    entry->knownBlack = knownBlack;
+    entry->knownEmpty = knownEmpty;
+    entry->anyBlack = anyBlack;
+    entry->allBlack = allBlack;
+    entry->validCount = validCount;
+
+    lineStateCache.replacements++;
+}
+
+static void DestroyLineStateCache(void)
+{
+    free(lineStateCache.entries);
+    memset(
+        &lineStateCache,
+        0,
+        sizeof(lineStateCache));
+}
+
+static void PrintLineStateCacheStats(void)
+{
+    unsigned long long lookups =
+        lineStateCache.hits +
+        lineStateCache.misses;
+
+    printf("\nLine-state cache statistics:\n");
+
+    printf(
+        "capacity     = %u\n",
+        (unsigned)LINE_STATE_CACHE_CAPACITY);
+
+    printf(
+        "hits         = %llu\n",
+        lineStateCache.hits);
+
+    printf(
+        "misses       = %llu\n",
+        lineStateCache.misses);
+
+    printf(
+        "inserts      = %llu\n",
+        lineStateCache.inserts);
+
+    printf(
+        "replacements = %llu\n",
+        lineStateCache.replacements);
+
+    if (lookups > 0) {
+        printf(
+            "hit rate     = %.2f%%\n",
+            100.0 *
+            (double)lineStateCache.hits /
+            (double)lookups);
+    }
+
+    if (lineStateCache.entries != NULL) {
+        printf(
+            "memory       = %.2f MB\n",
+            (double)(
+                LINE_STATE_CACHE_CAPACITY *
+                sizeof(LineStateCacheEntry)) /
+                (1024.0 * 1024.0));
+    }
+}
+
 FILE *input;
 
 Puzzle *CreatePuzzle() {
@@ -768,7 +1068,9 @@ Puzzle *CreatePuzzle() {
 
     }
 
-    // printf("puzzle created\n");
+    if (SHOULD_PRINT_STEPS) {
+        printf("puzzle created\n");
+    }
 
     return puzzle;
 
@@ -806,7 +1108,9 @@ void CopyColToLine(const Puzzle *puzzle, int col, CellState line[BOARD_SIZE]) {
 // read clues for current puzzle, former 25 = row clues, later 25 = col clues
 void ReadClues(int puzzleNum, Puzzle *puzzle) {
 
-    // printf("reading clues for puzzle number: %d\n", puzzleNum);
+    if (SHOULD_PRINT_STEPS) {
+        printf("reading clues for puzzle number: %d\n", puzzleNum);
+    }
 
     char line[256];
 
@@ -868,8 +1172,10 @@ void ReadClues(int puzzleNum, Puzzle *puzzle) {
 
                     }
 
-                    // printf("clues read successfully for puzzle number: %d\n", puzzleNum);
-                    
+                    if (SHOULD_PRINT_STEPS) {
+                        printf("clues read successfully for puzzle number: %d\n", puzzleNum);
+                    }
+
                     break;
 
                 }
@@ -1455,6 +1761,8 @@ LineResult SolveLine(
     const CellState line[BOARD_SIZE],
     const Clue *clue)
 {
+    performanceStats.solveLineCalls++;
+
     LineResult result;
 
     result.feasible = false;
@@ -1503,33 +1811,76 @@ LineResult SolveLine(
     LinePattern anyBlack = 0;
     LinePattern allBlack = FULL_LINE_MASK;
 
-    size_t validCount = 0;
+    uint32_t validCount = 0;
 
-    for (size_t i = 0;
-         i < set->patternCount;
-         i++) {
+    bool canUseStateCache =
+        !handle.temporary &&
+        lineStateCache.entries != NULL;
 
-        LinePattern pattern =
-            set->patterns[i];
+    bool cacheHit = false;
 
+    /*
+     * temporary PatternSet 在函式結束後會被釋放，
+     * 其指標不可存入全域行狀態快取。
+     */
+    #if ENABLE_LINE_STATE_CACHE
+        if (canUseStateCache) {
+            cacheHit = FindLineStateCache(
+                set,
+                knownBlack,
+                knownEmpty,
+                &anyBlack,
+                &allBlack,
+                &validCount);
+        }
+    #endif
+
+    if (!cacheHit) {
         /*
-         * pattern 不可將已知 EMPTY 塗黑。
+         * 快取未命中，掃描該 clue 的所有 patterns。
          */
-        if ((pattern & knownEmpty) != 0) {
-            continue;
+        for (size_t i = 0;
+             i < set->patternCount;
+             i++) {
+
+            LinePattern pattern =
+                set->patterns[i];
+
+            /*
+             * 不可將已知 EMPTY 塗黑。
+             */
+            if ((pattern & knownEmpty) != 0) {
+                continue;
+            }
+
+            /*
+             * 必須包含所有已知 BLACK。
+             */
+            if ((pattern & knownBlack) !=
+                knownBlack) {
+                continue;
+            }
+
+            anyBlack |= pattern;
+            allBlack &= pattern;
+            validCount++;
         }
 
         /*
-         * pattern 必須包含所有已知 BLACK。
+         * 即使 validCount == 0，也要快取。
+         * 矛盾狀態可能在 probing/backtracking 中重複出現。
          */
-        if ((pattern & knownBlack) !=
-            knownBlack) {
-            continue;
-        }
-
-        anyBlack |= pattern;
-        allBlack &= pattern;
-        validCount++;
+        #if ENABLE_LINE_STATE_CACHE
+            if (canUseStateCache) {
+                StoreLineStateCache(
+                    set,
+                    knownBlack,
+                    knownEmpty,
+                    anyBlack,
+                    allBlack,
+                    validCount);
+            }
+        #endif
     }
 
     if (validCount == 0) {
@@ -2128,6 +2479,7 @@ PropagationStatus FullyProbe(Puzzle *puzzle)
                      * 下一輪重新從 row 0、col 0 開始，
                      * 確保後續所有探測都基於最新棋盤。
                      */
+                    
                     break;
                 }
             }
@@ -2142,6 +2494,11 @@ PropagationStatus FullyProbe(Puzzle *puzzle)
          * 但沒有取得新資訊，代表完全探測已到固定點。
          */
         if (!changed) {
+
+            if (SHOULD_PRINT_STEPS) {
+                printf("FullyProbe() reached fixed point\n");
+            }
+
             return PROPAGATION_STABLE;
         }
     }
@@ -2228,6 +2585,10 @@ static BacktrackingStatus BacktrackRecursive(
      * 到這裡表示 FullyProbe() 已到達固定點，
      * 但棋盤仍然有 UNKNOWN。
      */
+    if (SHOULD_PRINT_STEPS) {
+        printf("Depth %d: FullyProbe() reached fixed point\n", depth);
+    }
+
     int row;
     int col;
 
@@ -2273,6 +2634,11 @@ static BacktrackingStatus BacktrackRecursive(
         /*
          * puzzle 此時已經包含完整答案，不要還原。
          */
+
+        if (SHOULD_PRINT_STEPS) {
+            printf("Depth %d: Found solution\n", depth);
+        }
+
         free(backup);
         return BACKTRACK_SOLVED;
     }
@@ -2286,6 +2652,10 @@ static BacktrackingStatus BacktrackRecursive(
     /*
      * BLACK 分支無解，還原到分支前的狀態。
      */
+    if (SHOULD_PRINT_STEPS) {
+        printf("Depth %d: BLACK branch has no solution, backtrack\n", depth);
+    }
+    
     memcpy(puzzle->board, backup, sizeof(puzzle->board));
 
     /*
@@ -2316,6 +2686,10 @@ static BacktrackingStatus BacktrackRecursive(
      *
      * 還原棋盤，通知上一層這個節點無解。
      */
+    if (SHOULD_PRINT_STEPS) {
+        printf("Depth %d: Both branches have no solution, backtrack\n", depth);
+    }
+
     memcpy(puzzle->board, backup, sizeof(puzzle->board));
     free(backup);
 
@@ -2971,6 +3345,13 @@ int main(void) {
         return EXIT_FAILURE;
     }
 
+    if (!InitializeLineStateCache()) {
+        fprintf(
+            stderr,
+            "Warning: failed to initialize "
+            "line-state cache; continuing without it.\n");
+    }
+
     // FILE *output = fopen("nonogram_output.txt", "w");
 
     // if (output == NULL) {
@@ -2983,11 +3364,15 @@ int main(void) {
 
     clock_t totalStart = clock();
 
+    int puzzleCount = 100;
+
     int solvedCount = 0;
     int noSolutionCount = 0;
     int errorCount = 0;
 
-    for (int puzzleNum = 1; puzzleNum <= PUZZLE_COUNT; puzzleNum++) {
+    for (int puzzleNum = 1; puzzleNum <= puzzleCount; puzzleNum++) {
+
+        printf("Puzzle %4d ", puzzleNum);
 
         clock_t start = clock();
         Puzzle *puzzle = CreatePuzzle();
@@ -3067,8 +3452,6 @@ int main(void) {
                 break;
         }
 
-        printf("Puzzle %4d ", puzzleNum);
-
         printf(
             "| puzzle: %9.3f s"
             " | cumulative: %10.3f s\n",
@@ -3088,6 +3471,8 @@ int main(void) {
         free(puzzle);
 
     }
+
+    clock_t totalEnd = clock();
 
     printf("\nPattern cache statistics:\n");
     printf(
@@ -3127,25 +3512,26 @@ int main(void) {
             (double)totalLookups);
     }
 
+    PrintLineStateCacheStats();
+
+    DestroyLineStateCache();
     DestroyPatternCache();
 
     // PrintBoard(puzzle);
     // ShowExeTime(start, end);
     // WritePuzzleAnswer("nonogram_output.txt", puzzle, puzzleNum);
 
-    clock_t totalEnd = clock();
-
     double totalSeconds =
         (double)(totalEnd - totalStart) /
         CLOCKS_PER_SEC;
 
     printf("\n");
-    printf("========================================\n");
-    printf("Finished %d puzzles\n", PUZZLE_COUNT);
+    printf("========================================\n\n");
+    printf("Finished %d puzzles\n", puzzleCount);
     printf("Solved      : %d\n", solvedCount);
     printf("No solution : %d\n", noSolutionCount);
-    printf("Errors       : %d\n", errorCount);
-    printf("Total time   : %.3f s\n", totalSeconds);
+    printf("Errors      : %d\n", errorCount);
+    printf("Total time  : %.3f s\n", totalSeconds);
     fclose(input);
     
     return solvedCount == BACKTRACK_SOLVED ? EXIT_SUCCESS : EXIT_FAILURE;
