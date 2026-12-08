@@ -14,10 +14,9 @@
 // defines
 #define BOARD_SIZE 25
 #define MAX_CLUES (BOARD_SIZE + 1) / 2 // 1 1 1 1 ... 1 = 13 * 1s
-#define PUZZLE_COUNT 1000
 
-#define FIRST_PUZZLE 287
-#define LAST_PUZZLE 287
+#define FIRST_PUZZLE 1
+#define LAST_PUZZLE 1000
 
 #define SHOULD_PRINT_STEPS false
 
