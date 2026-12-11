@@ -16,11 +16,9 @@
 #define MAX_CLUES (BOARD_SIZE + 1) / 2 // 1 1 1 1 ... 1 = 13 * 1s
 
 #define FIRST_PUZZLE 1
-#define LAST_PUZZLE 300
+#define LAST_PUZZLE 200
 
 #define SHOULD_PRINT_STEPS false
-
-#define TRY_MOST_LIKELY_FIRST 0
 
 #define FULL_LINE_MASK \
     ((UINT32_C(1) << BOARD_SIZE) - UINT32_C(1))
@@ -86,8 +84,14 @@ typedef enum {
 typedef enum {
     BACKTRACK_SOLVED,
     BACKTRACK_NO_SOLUTION,
+    BACKTRACK_CUTOFF,
     BACKTRACK_ERROR
 } BacktrackingStatus;
+
+typedef enum {
+    VALUE_MOST_COMMON_FIRST,
+    VALUE_LEAST_COMMON_FIRST
+} ValueOrder;
 
 // structs
 typedef struct {
@@ -217,6 +221,14 @@ typedef struct {
 } LineStateCache;
 
 typedef struct {
+    unsigned long long lineHits;
+    unsigned long long lineMisses;
+    unsigned long long lineReplacements;
+    unsigned long long patternScanCalls;
+    unsigned long long patternChecks;
+} CacheStatsSnapshot;
+
+typedef struct {
     bool feasible; // has answer or not
     CellState cells[BOARD_SIZE]; // what it looks
 
@@ -256,6 +268,7 @@ typedef struct {
     unsigned long long branches;
     unsigned long long contradictions;
     int maxDepth;
+    unsigned long long nodeLimit;
 } BacktrackingStats;
 
 
@@ -580,6 +593,44 @@ bool WritePuzzleAnswer(
     }
 
     return succeeded;
+}
+
+static CacheStatsSnapshot TakeCacheStatsSnapshot(void)
+{
+    CacheStatsSnapshot snapshot;
+
+    snapshot.lineHits =
+        lineStateCache.hits;
+
+    snapshot.lineMisses =
+        lineStateCache.misses;
+
+    snapshot.lineReplacements =
+        lineStateCache.replacements;
+
+    snapshot.patternScanCalls =
+        patternScanCalls;
+
+    snapshot.patternChecks =
+        patternChecks;
+
+    return snapshot;
+}
+
+static int CountUnknownCells(
+    const Puzzle *puzzle)
+{
+    int count = 0;
+
+    for (int row = 0; row < BOARD_SIZE; row++) {
+        for (int col = 0; col < BOARD_SIZE; col++) {
+            if (puzzle->board[row][col] == UNKNOWN) {
+                count++;
+            }
+        }
+    }
+
+    return count;
 }
 
 // ------------ [[ pattern cache ]] ------------
@@ -2261,7 +2312,8 @@ static SelectCellStatus SelectUnknownCellMRVBalanced(
     const Puzzle *puzzle,
     int *selectedRow,
     int *selectedCol,
-    CellState *preferredState)
+    CellState *preferredState,
+    ValueOrder valueOrder)
 {
     if (puzzle == NULL ||
         selectedRow == NULL ||
@@ -2440,17 +2492,20 @@ static SelectCellStatus SelectUnknownCellMRVBalanced(
             bestDifference = difference;
             bestPosition = position;
 
-            #if TRY_MOST_LIKELY_FIRST
+            if (valueOrder ==
+                VALUE_MOST_COMMON_FIRST) {
+
                 bestPreferredState =
                     blackCount >= emptyCount
                         ? BLACK
                         : EMPTY;
-            #else
+            }
+            else {
                 bestPreferredState =
                     blackCount <= emptyCount
                         ? BLACK
                         : EMPTY;
-            #endif
+            }
         }
     }
 
@@ -3067,13 +3122,19 @@ static bool SelectUnknownCell(
 static BacktrackingStatus BacktrackRecursive(
     Puzzle *puzzle,
     BacktrackingStats *stats,
-    int depth)
+    int depth,
+    ValueOrder valueOrder)
 {
     if (puzzle == NULL) {
         return BACKTRACK_ERROR;
     }
 
     if (stats != NULL) {
+        if (stats->nodeLimit > 0 &&
+            stats->nodes >= stats->nodeLimit) {
+            return BACKTRACK_CUTOFF;
+        }
+
         stats->nodes++;
 
         if (depth > stats->maxDepth) {
@@ -3101,7 +3162,8 @@ static BacktrackingStatus BacktrackRecursive(
             puzzle,
             &row,
             &col,
-            &preferredState);
+            &preferredState,
+            valueOrder);
 
     if (selectStatus == SELECT_CELL_SOLVED) {
         return ValidateSolvedPuzzle(puzzle)
@@ -3192,7 +3254,13 @@ static BacktrackingStatus BacktrackRecursive(
             BacktrackRecursive(
                 puzzle,
                 stats,
-                depth + 1);
+                depth + 1,
+                valueOrder);
+
+        if (recursiveStatus == BACKTRACK_CUTOFF) {
+            *puzzle = backup;
+            return BACKTRACK_CUTOFF;
+        }
 
         if (recursiveStatus ==
             BACKTRACK_SOLVED) {
@@ -3242,8 +3310,17 @@ BacktrackingStatus SolveWithBacktracking(
     /*
      * 只在搜尋樹根節點執行完整探測。
      */
+    // int unknownBeforeProbe =
+    // CountUnknownCells(puzzle);
+
     PropagationStatus propagationStatus =
         FullyProbe(puzzle);
+
+    // int unknownAfterProbe =
+    //     CountUnknownCells(puzzle);
+
+    // printf("Unknown before probe=%d\n", unknownBeforeProbe);
+    // printf("Unknown after probe=%d\n", unknownAfterProbe);
 
     if (propagationStatus ==
         PROPAGATION_CONTRADICTION) {
@@ -3270,13 +3347,122 @@ BacktrackingStatus SolveWithBacktracking(
         BacktrackRecursive(
             puzzle,
             stats,
-            0);
+            0,
+            VALUE_LEAST_COMMON_FIRST);
 
     if (result != BACKTRACK_SOLVED) {
         *puzzle = original;
     }
 
     return result;
+}
+
+BacktrackingStatus SolveWithRestart(
+    Puzzle *puzzle,
+    BacktrackingStats *finalStats)
+{
+    if (puzzle == NULL) {
+        return BACKTRACK_ERROR;
+    }
+
+    Puzzle original = *puzzle;
+
+    /*
+     * 根節點的 FullyProbe 只做一次。
+     */
+    PropagationStatus probeStatus =
+        FullyProbe(puzzle);
+
+    if (probeStatus ==
+        PROPAGATION_CONTRADICTION) {
+        *puzzle = original;
+        return BACKTRACK_NO_SOLUTION;
+    }
+
+    if (probeStatus ==
+        PROPAGATION_SOLVED) {
+        return ValidateSolvedPuzzle(puzzle)
+            ? BACKTRACK_SOLVED
+            : BACKTRACK_NO_SOLUTION;
+    }
+
+    Puzzle stableRoot = *puzzle;
+
+    /*
+     * 第一階段：少見優先。
+     */
+    BacktrackingStats rareStats = {0};
+    rareStats.nodeLimit = 10000;
+
+    BacktrackingStatus status =
+        BacktrackRecursive(
+            puzzle,
+            &rareStats,
+            0,
+            VALUE_LEAST_COMMON_FIRST);
+
+    if (status == BACKTRACK_SOLVED) {
+        if (finalStats != NULL) {
+            *finalStats = rareStats;
+        }
+
+        return BACKTRACK_SOLVED;
+    }
+
+    if (status == BACKTRACK_ERROR) {
+        *puzzle = original;
+        return BACKTRACK_ERROR;
+    }
+
+    if (status == BACKTRACK_NO_SOLUTION) {
+        *puzzle = original;
+        return BACKTRACK_NO_SOLUTION;
+    }
+
+    /*
+     * CUTOFF：改用常見優先重新搜尋。
+     */
+    *puzzle = stableRoot;
+
+    BacktrackingStats commonStats = {0};
+    commonStats.nodeLimit = 0; /* 不限制 */
+
+    status = BacktrackRecursive(
+        puzzle,
+        &commonStats,
+        0,
+        VALUE_MOST_COMMON_FIRST);
+
+    if (finalStats != NULL) {
+        /*
+         * 統計應包含兩次搜尋成本。
+         */
+        finalStats->nodes =
+            rareStats.nodes +
+            commonStats.nodes;
+
+        finalStats->branches =
+            rareStats.branches +
+            commonStats.branches;
+
+        finalStats->contradictions =
+            rareStats.contradictions +
+            commonStats.contradictions;
+
+        finalStats->maxDepth =
+            rareStats.maxDepth >
+                    commonStats.maxDepth
+                ? rareStats.maxDepth
+                : commonStats.maxDepth;
+
+        finalStats->nodeLimit = 0;
+    }
+
+    if (status != BACKTRACK_SOLVED) {
+        *puzzle = original;
+    }
+
+    return status;
 }
 
 // ------------ [[ testing ]] ------------
@@ -3957,9 +4143,10 @@ int main(void) {
 
         memset(&performanceStats, 0, sizeof(performanceStats));
 
+        CacheStatsSnapshot before = TakeCacheStatsSnapshot();
 
         BacktrackingStats stats;
-        BacktrackingStatus status = SolveWithBacktracking(puzzle, &stats);
+        BacktrackingStatus status = SolveWithRestart(puzzle, &stats);
 
         // if (status == BACKTRACK_SOLVED) {
         //     if (!ValidateSolvedPuzzle(puzzle)) {
@@ -3997,6 +4184,27 @@ int main(void) {
                 errorCount++;
                 break;
         }
+
+        CacheStatsSnapshot after =
+            TakeCacheStatsSnapshot();
+
+        unsigned long long puzzleLineHits =
+            after.lineHits - before.lineHits;
+
+        unsigned long long puzzleLineMisses =
+            after.lineMisses - before.lineMisses;
+
+        unsigned long long puzzleReplacements =
+            after.lineReplacements -
+            before.lineReplacements;
+
+        unsigned long long puzzleScanCalls =
+            after.patternScanCalls -
+            before.patternScanCalls;
+
+        unsigned long long puzzlePatternChecks =
+            after.patternChecks -
+            before.patternChecks;
 
         printf(
             "| puzzle: %9.3f s"
