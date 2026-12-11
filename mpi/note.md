@@ -5,6 +5,7 @@
 將一個程式分散給不同CPU來做平行化運算，MPI負責讓不同CPU之間可以溝通。
 
 ## 基本概念
+
 * process = CPU，像是學生
 * rank =  CPU的號碼，像是座號
 * size = 參與通訊的CPU數量，像是全班的人數
@@ -105,7 +106,7 @@
     *recv_disp, 收的資料分別放在串列的哪 (指定位移量來指定順序)  
     recv_type, 收的資料是哪種  
     comm 在哪個群組
-) = 每個學生都拿到相同的全班成績單，相當於收集+廣播
+) = 每個學生手上可能有不同數量的考卷，收回來統計，每個學生都拿到相同的全班成績單，相當於收集+廣播
 
 * MPI_Alltoallv(  
     *send_buffer, 送 (來源串列)  
@@ -126,6 +127,7 @@
     dims, 多少維度
     *size 大小多大
 ) = 創維度
+
 * MPI_Cart_create(  
     old_comm, 舊的群組
     dims, 多少維度
@@ -134,17 +136,20 @@
     *reorder, 要不要重排
     *cart_comm 新的群組  
 ) = 給新的群組，用指定維度
+
 * MPI_Cart_coords(  
     comm, 群組
     rank, 座號
     dims, 維度
     *coords 放座標
 ) = 座號轉座標
+
 * MPI_Cart_rank(  
     comm, 群組
     *corrds, 座標
     *rank 放座號
 ) = 座標轉座號
+
 * MPI_Comm_split(  
     comm, 群組
     partition, 分到哪一班
